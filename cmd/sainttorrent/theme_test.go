@@ -12,8 +12,14 @@ func TestNextThemeCycles(t *testing.T) {
 	if got := nextTheme(draculaTheme); got != monoTheme {
 		t.Errorf("nextTheme(dracula)=%s want mono", got.name)
 	}
-	if got := nextTheme(monoTheme); got != draculaTheme {
-		t.Errorf("nextTheme(mono)=%s want dracula", got.name)
+	if got := nextTheme(monoTheme); got != blueprintTheme {
+		t.Errorf("nextTheme(mono)=%s want blueprint", got.name)
+	}
+	if got := nextTheme(blueprintTheme); got != sumiTheme {
+		t.Errorf("nextTheme(blueprint)=%s want sumi", got.name)
+	}
+	if got := nextTheme(sumiTheme); got != draculaTheme {
+		t.Errorf("nextTheme(sumi)=%s want dracula", got.name)
 	}
 }
 
@@ -33,19 +39,39 @@ func TestResolveInitialTheme(t *testing.T) {
 		t.Error("invalid flag should warn")
 	}
 
-	// Valid flag wins.
-	warns = nil
-	if got := resolveInitialTheme("mono", true, dir, &warns); got != monoTheme {
-		t.Errorf("flag mono -> %s", got.name)
+	// Valid flags win (including new themes).
+	for _, tc := range []struct {
+		flag string
+		want *theme
+	}{
+		{"mono", monoTheme},
+		{"blueprint", blueprintTheme},
+		{"sumi", sumiTheme},
+		{"  Blueprint ", blueprintTheme},
+		{"SUMI", sumiTheme},
+	} {
+		warns = nil
+		if got := resolveInitialTheme(tc.flag, true, dir, &warns); got != tc.want {
+			t.Errorf("flag %q -> %s want %s", tc.flag, got.name, tc.want.name)
+		}
+		if len(warns) != 0 {
+			t.Errorf("flag %q unexpected warns: %v", tc.flag, warns)
+		}
 	}
 
 	// No flag -> valid persisted preference wins, silently.
-	warns = nil
-	if got := resolveInitialTheme("", true, dir, &warns); got != monoTheme {
-		t.Errorf("persisted mono -> %s", got.name)
-	}
-	if len(warns) != 0 {
-		t.Errorf("unexpected warns: %v", warns)
+	for _, want := range []*theme{monoTheme, blueprintTheme, sumiTheme} {
+		pdir := t.TempDir()
+		if err := saveUIPrefs(pdir, want.name); err != nil {
+			t.Fatalf("saveUIPrefs(%s): %v", want.name, err)
+		}
+		warns = nil
+		if got := resolveInitialTheme("", true, pdir, &warns); got != want {
+			t.Errorf("persisted %s -> %s", want.name, got.name)
+		}
+		if len(warns) != 0 {
+			t.Errorf("persisted %s unexpected warns: %v", want.name, warns)
+		}
 	}
 
 	// Persistence disabled -> ignore persisted file, use default.
@@ -116,16 +142,19 @@ func TestCycleThemePersists(t *testing.T) {
 	m.configDir = dir
 	m.persistEnabled = true
 
-	m.cycleTheme() // dracula -> mono
-	if m.theme != monoTheme {
-		t.Fatalf("theme=%s want mono", m.theme.name)
-	}
-	p, err := loadUIPrefs(dir)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if p.Theme != "mono" {
-		t.Errorf("persisted=%q want mono", p.Theme)
+	wantOrder := []*theme{monoTheme, blueprintTheme, sumiTheme, draculaTheme}
+	for _, want := range wantOrder {
+		m.cycleTheme()
+		if m.theme != want {
+			t.Fatalf("theme=%s want %s", m.theme.name, want.name)
+		}
+		p, err := loadUIPrefs(dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if p.Theme != want.name {
+			t.Errorf("persisted=%q want %q", p.Theme, want.name)
+		}
 	}
 }
 
