@@ -166,17 +166,22 @@ func TestCheckingShowsDiskProgressWhilePaused(t *testing.T) {
 	if row.checkingPercent() != 25 {
 		t.Fatalf("checking percent %v", row.checkingPercent())
 	}
-	for _, theme := range []*theme{monoTheme, draculaTheme} {
-		m := &model{width: 120, theme: theme}
+	for _, th := range []*theme{monoTheme, draculaTheme, blueprintTheme, sumiTheme} {
+		m := &model{width: 120, theme: th}
 		var view string
-		if theme == monoTheme {
-			view = monoRow(m, theme.styles, listColumns(120), false, row)
-		} else {
-			view = dracRow(theme.styles, listColumns(120), false, row)
+		switch th {
+		case monoTheme:
+			view = monoRow(m, th.styles, listColumns(120), false, row)
+		case draculaTheme:
+			view = dracRow(th.styles, listColumns(120), false, row)
+		case blueprintTheme:
+			view = blueprintRow(m, th.styles, listColumns(120), false, row)
+		case sumiTheme:
+			view = sumiRow(m, th.styles, listColumns(120), false, row)
 		}
 		plain := ansi.Strip(view)
 		if !strings.Contains(plain, "CHECKING") || strings.Contains(plain, "paused") {
-			t.Fatalf("checking row: %s", plain)
+			t.Fatalf("checking row (%s): %s", th.name, plain)
 		}
 	}
 	queued := downloader.SessionSnapshot{
@@ -190,17 +195,22 @@ func TestCheckingShowsDiskProgressWhilePaused(t *testing.T) {
 	if !strings.HasPrefix(qrow.checkingText(), "Queued for checking") {
 		t.Fatalf("queued detail %q", qrow.checkingText())
 	}
-	for _, theme := range []*theme{monoTheme, draculaTheme} {
-		m := &model{width: 120, theme: theme}
+	for _, th := range []*theme{monoTheme, draculaTheme, blueprintTheme, sumiTheme} {
+		m := &model{width: 120, theme: th}
 		var view string
-		if theme == monoTheme {
-			view = monoRow(m, theme.styles, listColumns(120), false, qrow)
-		} else {
-			view = dracRow(theme.styles, listColumns(120), false, qrow)
+		switch th {
+		case monoTheme:
+			view = monoRow(m, th.styles, listColumns(120), false, qrow)
+		case draculaTheme:
+			view = dracRow(th.styles, listColumns(120), false, qrow)
+		case blueprintTheme:
+			view = blueprintRow(m, th.styles, listColumns(120), false, qrow)
+		case sumiTheme:
+			view = sumiRow(m, th.styles, listColumns(120), false, qrow)
 		}
 		plain := ansi.Strip(view)
 		if !strings.Contains(plain, "QUEUED") || strings.Contains(plain, "DOWNLOADING") {
-			t.Fatalf("queued row: %s", plain)
+			t.Fatalf("queued row (%s): %s", th.name, plain)
 		}
 	}
 	if !parseCLIArgs([]string{"--recheck"}).verifyOnStartup {
@@ -208,5 +218,147 @@ func TestCheckingShowsDiskProgressWhilePaused(t *testing.T) {
 	}
 	if parseCLIArgs(nil).verifyOnStartup {
 		t.Fatal("full verification should be opt-in")
+	}
+}
+
+// TestNewThemesRenderFromSnapshotsWithoutLiveSessions verifies that blueprint
+// and sumi render both List and Detail views purely from cached snapshots
+// (with nil manager, nil sessions, and nil row.session), across all states and
+// widths, without panicking or exceeding the outer width budget.
+func TestNewThemesRenderFromSnapshotsWithoutLiveSessions(t *testing.T) {
+	rows := []sessionRow{
+		rowFromSnapshot(nil, downloader.SessionSnapshot{
+			Name:          "archlinux-2026.11.01-x86_64.iso",
+			InfoHash:      [20]byte{0x7a, 0x9c, 0x4e, 0x21},
+			TotalSize:     1267015352,
+			Percent:       68.4,
+			Status:        "Downloading",
+			DownloadSpeed: 44879052,
+			UploadSpeed:   3565158,
+			UploadedBytes: 192937984,
+		}),
+		rowFromSnapshot(nil, downloader.SessionSnapshot{
+			Name:          "debian-13.2.0-amd64-DVD-1.iso",
+			InfoHash:      [20]byte{0x11, 0x22, 0x33, 0x44},
+			TotalSize:     4123168604,
+			Percent:       100,
+			Status:        "Seeding",
+			Completed:     true,
+			UploadSpeed:   11744051,
+			UploadedBytes: 10114647818,
+		}),
+		rowFromSnapshot(nil, downloader.SessionSnapshot{
+			Name:      "Blender-4.5-OpenMovie.mkv",
+			InfoHash:  [20]byte{0x55, 0x66, 0x77, 0x88},
+			TotalSize: 15676630630,
+			Percent:   41.2,
+			Status:    "Checking",
+			Verification: downloader.VerificationSnapshot{
+				Active:         true,
+				TotalBytes:     15676630630,
+				CheckedBytes:   6458771820,
+				BytesPerSecond: 327680000,
+			},
+		}),
+		rowFromSnapshot(nil, downloader.SessionSnapshot{
+			Name:      "ubuntu-26.04.1-desktop-amd64.iso",
+			InfoHash:  [20]byte{0x99, 0xaa, 0xbb, 0xcc},
+			TotalSize: 6345814179,
+			Percent:   23.5,
+			Status:    "Paused",
+			Paused:    true,
+		}),
+		rowFromSnapshot(nil, downloader.SessionSnapshot{
+			Name:         "magnet:?xt=urn:btih:8f4e2b91",
+			InfoHash:     [20]byte{0x8f, 0x4e, 0x2b, 0x91},
+			Status:       "Metadata",
+			MetadataMode: true,
+		}),
+		{
+			name:        "wikipedia_en_all_maxi.zim",
+			infoHashHex: "deadbeef00000000000000000000000000000000",
+			totalSize:   109951162777,
+			percent:     12.1,
+			status:      "Error",
+			eta:         "—",
+			lastErrText: "disk full: no space left on device",
+		},
+	}
+
+	pieces := make([]downloader.PieceState, 64)
+	for i := range pieces {
+		switch {
+		case i < 40:
+			pieces[i] = downloader.PieceCompleted
+		case i < 48:
+			pieces[i] = downloader.PieceDownloading
+		default:
+			pieces[i] = downloader.PieceEmpty
+		}
+	}
+	detail := detailSnapshot{
+		valid:       true,
+		row:         rows[0],
+		pieceStates: pieces,
+		seeders:     142,
+		leechers:    38,
+		completed:   1840,
+		uploadPeers: downloader.UploadPeerStats{Interested: 6, Unchoked: 4},
+		peers: []downloader.PeerState{
+			{IP: "185.199.108.42", Port: 51413, Active: true, DownloadSpeed: 14 * 1024 * 1024, UploadSpeed: 512 * 1024, Interested: true},
+			{IP: "91.198.174.19", Port: 6881, Active: true, Choked: true, DownloadSpeed: 0, UploadSpeed: 128 * 1024},
+		},
+	}
+
+	for _, th := range []*theme{blueprintTheme, sumiTheme} {
+		for _, w := range []int{40, 80, 115} {
+			m := &model{
+				width:       w,
+				height:      34,
+				theme:       th,
+				rows:        rows,
+				selectedIdx: 0,
+				detail:      detail,
+				startupWarn: "startup warning",
+				flash:       "Theme: " + th.label,
+			}
+
+			listOut := th.renderList(m)
+			plainList := ansi.Strip(listOut)
+			if !strings.Contains(plainList, "archlinux") {
+				t.Fatalf("theme=%s w=%d list missing first row:\n%s", th.name, w, plainList)
+			}
+			for i, ln := range strings.Split(listOut, "\n") {
+				if ansi.StringWidth(ln) > outerWidth(w) {
+					t.Errorf("theme=%s w=%d list line %d width %d > %d: %q",
+						th.name, w, i, ansi.StringWidth(ln), outerWidth(w), ansi.Strip(ln))
+				}
+			}
+
+			detailOut := th.renderDetails(m)
+			plainDetail := ansi.Strip(detailOut)
+			peerWant := "185.199.108"
+			if w >= 80 {
+				peerWant = "185.199.108.42"
+			}
+			if !strings.Contains(plainDetail, "archlinux") || !strings.Contains(plainDetail, peerWant) {
+				t.Fatalf("theme=%s w=%d detail missing expected snapshot fields:\n%s", th.name, w, plainDetail)
+			}
+			for i, ln := range strings.Split(detailOut, "\n") {
+				if ansi.StringWidth(ln) > outerWidth(w) {
+					t.Errorf("theme=%s w=%d detail line %d width %d > %d: %q",
+						th.name, w, i, ansi.StringWidth(ln), outerWidth(w), ansi.Strip(ln))
+				}
+			}
+
+			// Empty list & invalid detail snapshots must also render safely.
+			emptyModel := &model{width: w, height: 24, theme: th}
+			if out := ansi.Strip(th.renderList(emptyModel)); !strings.Contains(out, "Press [a]") {
+				t.Fatalf("theme=%s w=%d empty list missing add hint:\n%s", th.name, w, out)
+			}
+			if out := ansi.Strip(th.renderDetails(emptyModel)); strings.TrimSpace(out) == "" {
+				t.Fatalf("theme=%s w=%d invalid detail rendered empty output", th.name, w)
+			}
+		}
 	}
 }

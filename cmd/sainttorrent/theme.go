@@ -163,11 +163,23 @@ var (
 		styles:     monoStyles(),
 		renderList: renderListMono, renderDetails: renderDetailsMono,
 	}
+	blueprintTheme = &theme{
+		name: "blueprint", label: "CAD Blueprint",
+		styles:     blueprintStyles(),
+		renderList: renderListBlueprint, renderDetails: renderDetailsBlueprint,
+	}
+	sumiTheme = &theme{
+		name: "sumi", label: "Kyoto Sumi-e",
+		styles:     sumiStyles(),
+		renderList: renderListSumi, renderDetails: renderDetailsSumi,
+	}
 
-	themes      = []*theme{draculaTheme, monoTheme}
+	themes      = []*theme{draculaTheme, monoTheme, blueprintTheme, sumiTheme}
 	themeByName = map[string]*theme{
-		draculaTheme.name: draculaTheme,
-		monoTheme.name:    monoTheme,
+		draculaTheme.name:   draculaTheme,
+		monoTheme.name:      monoTheme,
+		blueprintTheme.name: blueprintTheme,
+		sumiTheme.name:      sumiTheme,
 	}
 )
 
