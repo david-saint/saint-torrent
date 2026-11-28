@@ -249,6 +249,8 @@ func bpTitleBlock(st styles, bw int, g, dwg, sheet, subtitle string, splitBelowC
 		seg1 := splitBelowCol
 		seg2 := leftW - splitBelowCol - 1
 		sb.WriteString(g + bdr.Render("┼"+strings.Repeat("─", seg1)+"┬"+strings.Repeat("─", seg2)+"┴"+strings.Repeat("─", tbW)+"┼") + "\n")
+	} else if splitBelowCol > 0 && splitBelowCol == leftW {
+		sb.WriteString(g + bdr.Render("┼"+strings.Repeat("─", leftW)+"┼"+strings.Repeat("─", tbW)+"┼") + "\n")
 	} else {
 		sb.WriteString(g + bdr.Render("┼"+strings.Repeat("─", leftW)+"┴"+strings.Repeat("─", tbW)+"┼") + "\n")
 	}
@@ -488,8 +490,21 @@ func renderListBlueprint(m *model) string {
 	}
 	var sub, sheet string
 	if bw >= 90 {
-		sub = fmt.Sprintf("AGGREGATE: DL %s  |  UL %s  |  DHT %d  |  PORT %s",
+		subBudget := bw - 33 // leftW(bw-28-3) - 2 interior padding cells
+		fullSub := fmt.Sprintf("AGGREGATE: DL %s  |  UL %s  |  DHT %d  |  PORT %s",
 			formatSpeed(totalDown), formatSpeed(totalUp), dhtNodes, portStr)
+		midSub := fmt.Sprintf("AGGREGATE: DL %s  |  UL %s  |  DHT %d",
+			formatSpeed(totalDown), formatSpeed(totalUp), dhtNodes)
+		compactSub := fmt.Sprintf("DL %s | UL %s | DHT %d",
+			formatSpeed(totalDown), formatSpeed(totalUp), dhtNodes)
+		switch {
+		case dispWidth(fullSub) <= subBudget:
+			sub = fullSub
+		case dispWidth(midSub) <= subBudget:
+			sub = midSub
+		default:
+			sub = compactSub
+		}
 		sheet = "SHEET 1 OF 2 | " + countStr
 	} else {
 		sub = fmt.Sprintf("DL %s | UL %s | DHT %d", formatSpeed(totalDown), formatSpeed(totalUp), dhtNodes)
@@ -783,13 +798,19 @@ func renderDetailsBlueprint(m *model) string {
 
 	var sb strings.Builder
 
-	// Engineering title block + spec sheet (two-column when bw >= 90, stacked when narrower).
-	if bw >= 90 {
-		specLeftW := 56
-		if specLeftW > bw-34 {
-			specLeftW = (bw - 3) / 2
-		}
-		specRightW := bw - specLeftW - 3
+	// Engineering title block + spec sheet (two-column when both sides fit cleanly,
+	// sizing the right column from measured content so ETA/FLOW/PEERS don't clip).
+	rightState := " " + st.Dim.Render("STATE  ") + codeSt.Render(code+" "+statusLabel) + "  " + st.Dim.Render("ETA ") + st.Bold.Render(row.eta)
+	rightFlow := " " + st.Dim.Render("FLOW   ") + st.AccentBold.Render("↓ "+formatSpeed(row.downloadSpeed)) + "   " + st.StatusSeeding.Render("↑ "+formatSpeed(row.uploadSpeed))
+	rightSwarm := " " + st.Dim.Render("SWARM  ") + st.Primary.Render(fmt.Sprintf("%d S · %d L · %d C", d.seeders, d.leechers, d.completed))
+	rightPeers := " " + st.Dim.Render("PEERS  ") + st.Primary.Render(fmt.Sprintf("%d LINKED (%d INT / %d SLOTS)", len(active), d.uploadPeers.Interested, d.uploadPeers.Unchoked))
+	rightPct := " " + st.Dim.Render(pctLabel+"  ") + st.Muted.Render(fmt.Sprintf("%.1f%%", pct))
+
+	rightNeed := max(dispWidth(rightState), max(dispWidth(rightFlow), max(dispWidth(rightSwarm), max(dispWidth(rightPeers), dispWidth(rightPct))))) + 1
+	specRightW := max(rightNeed, bw-56-3)
+	specLeftW := bw - specRightW - 3
+
+	if bw >= 90 && specLeftW >= 42 {
 		sb.WriteString(bpTitleBlock(st, bw, g, "SAINT-01D", "SHEET 2 OF 2 | PIECE GRID", "TARGET: "+row.name, specLeftW))
 
 		rowPair := func(l, r string) string {
@@ -806,24 +827,24 @@ func renderDetailsBlueprint(m *model) string {
 
 		sb.WriteString(rowPair(
 			" "+st.Dim.Render("FILE   ")+st.Bold.Render(truncateRight(row.name, max(1, specLeftW-9))),
-			" "+st.Dim.Render("STATE  ")+codeSt.Render(code+" "+statusLabel)+"  "+st.Dim.Render("ETA ")+st.Bold.Render(row.eta),
+			rightState,
 		))
 		sb.WriteString(rowPair(
 			" "+st.Dim.Render("SHA1   ")+st.Muted.Render(truncateRight(row.infoHashHex, max(1, specLeftW-9))),
-			" "+st.Dim.Render("FLOW   ")+st.AccentBold.Render("↓ "+formatSpeed(row.downloadSpeed))+"   "+st.StatusSeeding.Render("↑ "+formatSpeed(row.uploadSpeed)),
+			rightFlow,
 		))
 		sb.WriteString(rowPair(
 			" "+st.Dim.Render("VOLUME ")+st.Primary.Render(volStr)+"  "+st.Dim.Render("UP "+formatBytes(row.uploadedBytes)+" (R "+monoRatio(row)+")"),
-			" "+st.Dim.Render("SWARM  ")+st.Primary.Render(fmt.Sprintf("%d S · %d L · %d C", d.seeders, d.leechers, d.completed)),
+			rightSwarm,
 		))
 		sb.WriteString(rowPair(
 			" "+st.Dim.Render("PORT   ")+st.Muted.Render(portStr)+"   "+st.Dim.Render("SPARK ")+monoSparkline(m.speedHistory[row.infoHashHex], st),
-			" "+st.Dim.Render("PEERS  ")+st.Primary.Render(fmt.Sprintf("%d LINKED (%d INT / %d SLOTS)", len(active), d.uploadPeers.Interested, d.uploadPeers.Unchoked)),
+			rightPeers,
 		))
 		barW := max(5, specLeftW-16)
 		sb.WriteString(rowPair(
 			" "+bpDimBar(pct, barW, bpBarFillStyle(st, row, false), st.Track)+" "+st.AccentBold.Render(fmt.Sprintf("%5.1f%%", pct)),
-			" "+st.Dim.Render(pctLabel+"  ")+st.Muted.Render(fmt.Sprintf("%.1f%%", pct)),
+			rightPct,
 		))
 		sb.WriteString(g + bdr.Render("├"+strings.Repeat("─", specLeftW)+"┴"+strings.Repeat("─", specRightW)+"┤") + "\n")
 	} else {
@@ -866,14 +887,15 @@ func renderDetailsBlueprint(m *model) string {
 		sb.WriteString(g + bpRule(st, bw, "├", "─", "┤") + "\n")
 	}
 
-	// SEC A-A // HEX-OFFSET PIECE MATRIX
-	if !row.metadataMode {
-		sb.WriteString(bpRenderPieceMatrix(st, d.pieceStates, bw, g))
-		sb.WriteString(g + bpRule(st, bw, "├", "─", "┤") + "\n")
-	}
-
-	// SEC B-B // ACTIVE PEER SCHEMATIC
+	// SEC A-A // ACTIVE PEER SCHEMATIC (rendered before the piece matrix so peers
+	// remain immediately visible on the first screen even for large torrents).
 	sb.WriteString(bpRenderPeersSection(st, row, active, bw, g))
+
+	// SEC B-B // HEX-OFFSET PIECE MATRIX
+	if !row.metadataMode {
+		sb.WriteString(g + bpRule(st, bw, "├", "─", "┤") + "\n")
+		sb.WriteString(bpRenderPieceMatrix(st, d.pieceStates, bw, g))
+	}
 	sb.WriteString(g + bpRule(st, bw, "┼", "─", "┼") + "\n")
 
 	spaceActionHelp := getSpaceActionHelp(row.paused, row.completed)
@@ -889,10 +911,11 @@ func renderDetailsBlueprint(m *model) string {
 	return sb.String()
 }
 
-// bpRenderPieceMatrix draws SEC A-A with hex-offset row labels (0x00, 0x20, …),
+// bpRenderPieceMatrix draws SEC B-B with hex-offset row labels (0x00, 0x20, …),
 // 8-piece column dividers, and per-row completion counts. Consecutive identical
-// states inside each 8-piece bank are batched into a single Render call so
-// 50k-piece torrents stay fast and low-allocation.
+// states inside each 8-piece bank are batched into a single Render call and row
+// framing uses the exact known row width so large torrents avoid per-row ANSI
+// width re-measurement.
 func bpRenderPieceMatrix(st styles, pieces []downloader.PieceState, bw int, g string) string {
 	var sb strings.Builder
 	innerW := max(1, bw-4)
@@ -912,7 +935,7 @@ func bpRenderPieceMatrix(st styles, pieces []downloader.PieceState, bw int, g st
 		}
 	}
 
-	hdrLeft := st.AccentBold.Render(fmt.Sprintf("SEC A-A // PIECE MATRIX [%d BLOCKS]", len(pieces)))
+	hdrLeft := st.AccentBold.Render(fmt.Sprintf("SEC B-B // PIECE MATRIX [%d PIECES]", len(pieces)))
 	hdrRight := st.Primary.Render(fmt.Sprintf("▓ %d HAVE  ", have)) +
 		st.AccentBold.Render(fmt.Sprintf("◆ %d DL  ", dl)) +
 		st.Dim.Render(fmt.Sprintf("· %d PEND", pend))
@@ -927,13 +950,22 @@ func bpRenderPieceMatrix(st styles, pieces []downloader.PieceState, bw int, g st
 		return sb.String()
 	}
 
-	// Narrow fallback: use batched renderPieceMap directly so tiny terminals never overflow.
+	wall := st.Hairline.Render("│")
+	rowPrefix := g + wall + " "
+
+	// Narrow fallback: write directly with known cell width so tiny terminals
+	// never overflow and skip per-row ANSI width scans.
 	if innerW < 59 {
 		perRow := max(1, innerW)
 		if bw >= 4 {
 			for start := 0; start < len(pieces); start += perRow {
 				end := min(len(pieces), start+perRow)
-				sb.WriteString(g + bpFrameLine(st, bpBatchPieceRun(st, pieces[start:end], false), bw, false) + "\n")
+				sb.WriteString(rowPrefix)
+				sb.WriteString(bpBatchPieceRun(st, pieces[start:end], false))
+				if rem := innerW - (end - start); rem > 0 {
+					sb.WriteString(strings.Repeat(" ", rem))
+				}
+				sb.WriteString(" " + wall + "\n")
 			}
 		} else {
 			sb.WriteString(renderPieceMap(st, pieces, perRow, g, "▓", "◆", "·") + "\n")
@@ -942,6 +974,12 @@ func bpRenderPieceMatrix(st styles, pieces []downloader.PieceState, bw int, g st
 	}
 
 	spaced := innerW >= 87
+	rowVisW := 59
+	if spaced {
+		rowVisW = 87
+	}
+	rightSuffix := strings.Repeat(" ", max(0, innerW-rowVisW)) + " " + wall + "\n"
+
 	hexFmt := "0x%02X   "
 	if len(pieces) > 0xFFFF {
 		hexFmt = "0x%05X"
@@ -961,9 +999,13 @@ func bpRenderPieceMatrix(st styles, pieces []downloader.PieceState, bw int, g st
 	openPipe := st.Hairline.Render("│ ")
 	for rowStart := 0; rowStart < len(pieces); rowStart += 32 {
 		rowEnd := min(len(pieces), rowStart+32)
-		var line strings.Builder
-		line.WriteString(st.Accent.Render(bpPadRight(fmt.Sprintf(hexFmt, rowStart), 7)) + " ")
-		line.WriteString(openPipe)
+		sb.WriteString(rowPrefix)
+		offsetStr := fmt.Sprintf(hexFmt, rowStart)
+		if len(offsetStr) > 7 {
+			offsetStr = offsetStr[:7]
+		}
+		sb.WriteString(st.Accent.Render(offsetStr) + " ")
+		sb.WriteString(openPipe)
 
 		rowHave := 0
 		for i := rowStart; i < rowEnd; i++ {
@@ -974,12 +1016,12 @@ func bpRenderPieceMatrix(st styles, pieces []downloader.PieceState, bw int, g st
 
 		for bank := 0; bank < 4; bank++ {
 			if bank > 0 {
-				line.WriteString(sepPipe)
+				sb.WriteString(sepPipe)
 			}
 			bStart := rowStart + bank*8
 			bEnd := min(rowEnd, bStart+8)
 			if bStart < bEnd {
-				line.WriteString(bpBatchPieceRun(st, pieces[bStart:bEnd], spaced))
+				sb.WriteString(bpBatchPieceRun(st, pieces[bStart:bEnd], spaced))
 			}
 			// Pad any short final bank so the right column border aligns.
 			present := max(0, bEnd-bStart)
@@ -990,16 +1032,16 @@ func bpRenderPieceMatrix(st styles, pieces []downloader.PieceState, bw int, g st
 					if present == 0 {
 						padCells-- // 8 spaced cells = 15 wide, not 16
 					}
-					line.WriteString(strings.Repeat(" ", padCells))
+					sb.WriteString(strings.Repeat(" ", padCells))
 				} else {
-					line.WriteString(strings.Repeat(" ", missing))
+					sb.WriteString(strings.Repeat(" ", missing))
 				}
 			}
 		}
 
-		line.WriteString(sepPipe)
-		line.WriteString(st.Muted.Render(fmt.Sprintf("%2d/%2d", rowHave, rowEnd-rowStart)))
-		sb.WriteString(g + bpFrameLine(st, line.String(), bw, false) + "\n")
+		sb.WriteString(sepPipe)
+		sb.WriteString(st.Muted.Render(fmt.Sprintf("%2d/%2d", rowHave, rowEnd-rowStart)))
+		sb.WriteString(rightSuffix)
 	}
 	return sb.String()
 }
@@ -1053,7 +1095,7 @@ func bpRenderPeersSection(st styles, row sessionRow, active []downloader.PeerSta
 		innerW = bw
 	}
 
-	hdrLeft := st.AccentBold.Render("SEC B-B // ACTIVE PEER SCHEMATIC")
+	hdrLeft := st.AccentBold.Render("SEC A-A // ACTIVE PEER SCHEMATIC")
 	hdrRight := st.Dim.Render(fmt.Sprintf("%d ACTIVE LINKS", len(active)))
 	if dispWidth(hdrLeft)+dispWidth(hdrRight)+1 <= innerW {
 		sb.WriteString(g + bpFrameLine(st, spread(hdrLeft, hdrRight, innerW), bw, false) + "\n")

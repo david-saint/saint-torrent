@@ -362,3 +362,80 @@ func TestNewThemesRenderFromSnapshotsWithoutLiveSessions(t *testing.T) {
 		}
 	}
 }
+
+func TestBlueprintDetailLayoutAndPieceMatrix(t *testing.T) {
+	row := rowFromSnapshot(nil, downloader.SessionSnapshot{
+		Name:          "archlinux-2026.11.01-x86_64.iso",
+		InfoHash:      [20]byte{0x7a, 0x9c, 0x4e, 0x21},
+		TotalSize:     1267015352,
+		Percent:       68.4,
+		Status:        "Downloading",
+		DownloadSpeed: 44879052,
+		UploadSpeed:   3565158,
+		UploadedBytes: 192937984,
+	})
+	pieces := make([]downloader.PieceState, 1024)
+	for i := range pieces {
+		switch {
+		case i < 700:
+			pieces[i] = downloader.PieceCompleted
+		case i < 720:
+			pieces[i] = downloader.PieceDownloading
+		default:
+			pieces[i] = downloader.PieceEmpty
+		}
+	}
+	detail := detailSnapshot{
+		valid:       true,
+		row:         row,
+		pieceStates: pieces,
+		seeders:     142,
+		leechers:    38,
+		completed:   1840,
+		uploadPeers: downloader.UploadPeerStats{Interested: 6, Unchoked: 4},
+		peers: []downloader.PeerState{
+			{IP: "185.199.108.42", Port: 51413, Active: true, DownloadSpeed: 14 * 1024 * 1024, UploadSpeed: 512 * 1024, Interested: true},
+		},
+	}
+
+	// bw=90 (m.width=94) previously clipped right-column ETA/FLOW/PEERS and list subtitle PORT.
+	m := &model{
+		width:       94,
+		height:      34,
+		theme:       blueprintTheme,
+		rows:        []sessionRow{row},
+		selectedIdx: 0,
+		detail:      detail,
+	}
+
+	plainList := ansi.Strip(blueprintTheme.renderList(m))
+	if listLines := strings.Split(plainList, "\n"); len(listLines) > 2 && strings.Contains(listLines[2], "…") {
+		t.Errorf("blueprint list subtitle clipped at width=94 (bw=90): %q", listLines[2])
+	}
+
+	plainDetail := ansi.Strip(blueprintTheme.renderDetails(m))
+	for _, want := range []string{"ETA ~8s", "1 LINKED (6 INT / 4 SLOTS)", "PIECE MATRIX [1024 PIECES]"} {
+		if !strings.Contains(plainDetail, want) {
+			t.Errorf("blueprint detail at width=94 missing %q:\n%s", want, plainDetail)
+		}
+	}
+	if strings.Contains(plainDetail, "BLOCKS]") {
+		t.Errorf("blueprint piece matrix should label PIECES, not BLOCKS")
+	}
+	peerPos := strings.Index(plainDetail, "ACTIVE PEER SCHEMATIC")
+	matrixPos := strings.Index(plainDetail, "PIECE MATRIX")
+	if peerPos < 0 || matrixPos < 0 || peerPos >= matrixPos {
+		t.Errorf("expected ACTIVE PEER SCHEMATIC (%d) before PIECE MATRIX (%d)", peerPos, matrixPos)
+	}
+
+	for _, w := range []int{40, 80, 94, 115} {
+		m.width = w
+		out := blueprintTheme.renderDetails(m)
+		for i, ln := range strings.Split(out, "\n") {
+			if ansi.StringWidth(ln) > outerWidth(w) {
+				t.Errorf("blueprint detail (1024 pieces) w=%d line %d width %d > %d: %q",
+					w, i, ansi.StringWidth(ln), outerWidth(w), ansi.Strip(ln))
+			}
+		}
+	}
+}
