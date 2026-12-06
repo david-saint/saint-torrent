@@ -135,14 +135,17 @@ type cachedWriter struct {
 }
 
 // Minimum torrent piece length and payload file length for enabling F_NOCACHE
-// on Darwin write handles. Large writes (>= 1 MiB) hit full device bandwidth
-// uncached while avoiding multi-GB page-cache backlogs and periodic fsync
-// stalls; small pieces and tiny files stay buffered so the OS can coalesce
-// writes. Vars so tests can exercise the path with small fixtures; treat as
-// constants in production.
+// on Darwin external-volume write handles (volumeGuard != nil). On external USB
+// drives, large uncached writes (>= 1 MiB) hit full device bandwidth while
+// avoiding multi-GB page-cache backlogs and periodic fsync stalls; internal
+// NVMe volumes, small pieces, and tiny files stay buffered so OS write
+// coalescing and parallel page-cache bursts remain intact. Vars so tests can
+// exercise the path on t.TempDir() and with small fixtures; treat as constants
+// in production.
 var (
 	writeNoCacheMinPieceLen int64 = 1 << 20
 	writeNoCacheMinFileLen  int64 = 1 << 20
+	writeNoCacheAllVolumes        = false
 )
 
 // fileLayout holds a file's byte range within the torrent plus lazily-opened,
@@ -719,7 +722,7 @@ func NewFileStorage(baseDir string, files []FileInfo, pieceLength int64) (*FileS
 			length:             file.Length,
 			startOffset:        currentOffset,
 			endOffset:          currentOffset + file.Length,
-			preferWriteNoCache: writeNoCacheSupported && pieceLength >= writeNoCacheMinPieceLen && file.Length >= writeNoCacheMinFileLen,
+			preferWriteNoCache: writeNoCacheSupported && (volumeGuard != nil || writeNoCacheAllVolumes) && pieceLength >= writeNoCacheMinPieceLen && file.Length >= writeNoCacheMinFileLen,
 		}
 		layouts = append(layouts, layout)
 		currentOffset += file.Length

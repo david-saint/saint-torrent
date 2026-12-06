@@ -15,12 +15,6 @@ const (
 	// hotPieceCacheMaxPieceBytes caps the size of a single cached piece so one
 	// unusually large piece does not crowd out the rest of the cache.
 	hotPieceCacheMaxPieceBytes int64 = 16 << 20
-
-	// uploadDiskReadConcurrencyWhileDownloading caps concurrent cold disk reads
-	// on the upload path while the session is still downloading, preventing
-	// random 16 KiB seed reads from starving active piece writes on slow volumes.
-	// Completed seeding sessions bypass this gate completely.
-	uploadDiskReadConcurrencyWhileDownloading = 2
 )
 
 // hotPieceCacheLimit overrides hotPieceCacheDefaultMaxBytes when positive (tests).
@@ -36,12 +30,13 @@ type hotPieceKey struct {
 }
 
 type hotPieceEntry struct {
-	// Keep 64-bit atomic first so it stays 8-byte aligned on 32-bit platforms.
-	lastUse atomic.Int64
-	key     hotPieceKey
-	data    []byte
-	buf     *[]byte
-	owner   *Session
+	referenced atomic.Bool
+	key        hotPieceKey
+	data       []byte
+	buf        *[]byte
+	owner      *Session
+	prev       *hotPieceEntry
+	next       *hotPieceEntry
 }
 
 type hotPieceEvicted struct {
@@ -53,18 +48,18 @@ type hotPieceEvicted struct {
 // pieces. It lets uploadPump serve fresh pieces (announced via Have moments
 // after completion) straight from RAM instead of issuing random 16 KiB pread
 // syscalls against the download volume — which also keeps F_NOCACHE piece
-// writes on macOS from punishing immediate re-seeding.
+// writes on macOS external volumes from punishing immediate re-seeding.
 //
-// Reads take only RLock and update lastUse atomically when the cache clock has
-// moved, so concurrent upload goroutines never serialize against each other.
-// Ownership of the pooled piece buffer passes into the cache on insert and is
-// returned to owner.putPieceBuf once the entry is evicted or purged.
+// Reads take only RLock and mark entry.referenced atomically (without taking
+// the write lock). Writes maintain an intrusive circular doubly-linked CLOCK
+// ring so eviction runs in O(1) amortized time with zero map scans. Ownership
+// of the pooled piece buffer passes into the cache on insert and is returned to
+// owner.putPieceBuf once the entry is evicted or purged.
 type hotPieceCache struct {
-	// Keep 64-bit atomic first so it stays 8-byte aligned on 32-bit platforms.
-	clock atomic.Int64
 	mu    sync.RWMutex
 	bytes int64
 	items map[hotPieceKey]*hotPieceEntry
+	hand  *hotPieceEntry
 }
 
 var hotPieces hotPieceCache
@@ -96,11 +91,61 @@ func (c *hotPieceCache) readBlock(sessionID uint64, pieceIndex, begin int64, dst
 		return false
 	}
 	copy(dst, entry.data[begin:end])
-	if now := c.clock.Load(); entry.lastUse.Load() != now {
-		entry.lastUse.Store(c.clock.Add(1))
+	if !entry.referenced.Load() {
+		entry.referenced.Store(true)
 	}
 	c.mu.RUnlock()
 	return true
+}
+
+// linkBeforeHandLocked inserts e immediately behind c.hand so new entries wait
+// a full pass of the CLOCK hand before becoming eviction candidates.
+// Caller holds c.mu exclusively.
+func (c *hotPieceCache) linkBeforeHandLocked(e *hotPieceEntry) {
+	if c.hand == nil {
+		e.prev = e
+		e.next = e
+		c.hand = e
+		return
+	}
+	tail := c.hand.prev
+	e.prev = tail
+	e.next = c.hand
+	tail.next = e
+	c.hand.prev = e
+}
+
+// unlinkLocked removes e from the CLOCK ring and advances c.hand if e was the
+// hand entry. Caller holds c.mu exclusively.
+func (c *hotPieceCache) unlinkLocked(e *hotPieceEntry) {
+	if e.next == e {
+		c.hand = nil
+	} else {
+		e.prev.next = e.next
+		e.next.prev = e.prev
+		if c.hand == e {
+			c.hand = e.next
+		}
+	}
+	e.prev = nil
+	e.next = nil
+}
+
+// evictOneLocked advances the CLOCK hand until it finds an unreferenced entry
+// and unlinks it in O(1) amortized time. Caller holds c.mu exclusively.
+func (c *hotPieceCache) evictOneLocked() *hotPieceEntry {
+	for c.hand != nil {
+		cand := c.hand
+		if cand.referenced.Swap(false) {
+			c.hand = cand.next
+			continue
+		}
+		c.unlinkLocked(cand)
+		delete(c.items, cand.key)
+		c.bytes -= int64(len(cand.data))
+		return cand
+	}
+	return nil
 }
 
 // put hands ownership of buf (backing data) to the cache, reporting whether the
@@ -128,37 +173,25 @@ func (c *hotPieceCache) put(owner *Session, pieceIndex int64, data []byte, buf *
 		c.items = make(map[hotPieceKey]*hotPieceEntry)
 	}
 	if existing, ok := c.items[key]; ok {
+		c.unlinkLocked(existing)
+		delete(c.items, key)
 		c.bytes -= int64(len(existing.data))
 		evicted = append(evicted, hotPieceEvicted{owner: existing.owner, buf: existing.buf})
-		delete(c.items, key)
 	}
-	for c.bytes+size > limit && len(c.items) > 0 {
-		var oldestKey hotPieceKey
-		var oldest *hotPieceEntry
-		var oldestStamp int64
-		for k, e := range c.items {
-			stamp := e.lastUse.Load()
-			if oldest == nil || stamp < oldestStamp {
-				oldestKey = k
-				oldest = e
-				oldestStamp = stamp
-			}
-		}
-		if oldest == nil {
+	for c.bytes+size > limit && c.hand != nil {
+		cand := c.evictOneLocked()
+		if cand == nil {
 			break
 		}
-		delete(c.items, oldestKey)
-		c.bytes -= int64(len(oldest.data))
-		evicted = append(evicted, hotPieceEvicted{owner: oldest.owner, buf: oldest.buf})
+		evicted = append(evicted, hotPieceEvicted{owner: cand.owner, buf: cand.buf})
 	}
-	stamp := c.clock.Add(1)
 	entry := &hotPieceEntry{
 		key:   key,
 		data:  data,
 		buf:   buf,
 		owner: owner,
 	}
-	entry.lastUse.Store(stamp)
+	c.linkBeforeHandLocked(entry)
 	c.items[key] = entry
 	c.bytes += size
 	c.mu.Unlock()
@@ -180,6 +213,7 @@ func (c *hotPieceCache) purgeSession(sessionID uint64) {
 	c.mu.Lock()
 	for k, e := range c.items {
 		if k.sessionID == sessionID {
+			c.unlinkLocked(e)
 			delete(c.items, k)
 			c.bytes -= int64(len(e.data))
 			evicted = append(evicted, hotPieceEvicted{owner: e.owner, buf: e.buf})
@@ -195,25 +229,11 @@ func (c *hotPieceCache) purgeSession(sessionID uint64) {
 }
 
 // readUploadBlock fills buf for a peer's MsgRequest, checking the hot-piece RAM
-// cache first and falling back to Storage.ReadBlock. While downloading, cold
-// disk reads pass through uploadDiskReadGate so random seed reads cannot flood
-// a slow download volume; completed seeding torrents run ungated.
-func (s *Session) readUploadBlock(index, begin int64, buf []byte, downloading bool) error {
+// cache first and falling back directly to Storage.ReadBlock without ever
+// blocking the peer loop on a shared semaphore.
+func (s *Session) readUploadBlock(index, begin int64, buf []byte) error {
 	if hotPieces.readBlock(s.hotCacheID, index, begin, buf) {
 		return nil
-	}
-	if downloading && s.uploadDiskReadGate != nil {
-		if s.ctx != nil {
-			select {
-			case s.uploadDiskReadGate <- struct{}{}:
-				defer func() { <-s.uploadDiskReadGate }()
-			case <-s.ctx.Done():
-				return s.ctx.Err()
-			}
-		} else {
-			s.uploadDiskReadGate <- struct{}{}
-			defer func() { <-s.uploadDiskReadGate }()
-		}
 	}
 	_, err := s.Storage.ReadBlock(index, begin, buf)
 	return err

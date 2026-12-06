@@ -8,12 +8,47 @@ import (
 	"testing"
 )
 
+func TestWriteNoCacheStaysBufferedOnInternalVolume(t *testing.T) {
+	if !writeNoCacheSupported {
+		t.Skip("F_NOCACHE write path is Darwin-only")
+	}
+
+	// t.TempDir() lives on the internal boot volume (volumeGuard == nil), so
+	// even large files/pieces stay buffered to preserve fast NVMe throughput.
+	const pieceLen = 1 << 20
+	const fileLen = 2 << 20
+	st, err := NewFileStorage(t.TempDir(), []FileInfo{{Path: "internal.bin", Length: fileLen}}, pieceLen)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	if st.files[0].volumeGuard != nil {
+		t.Skip("t.TempDir() resolved onto an external /Volumes mount")
+	}
+	if st.files[0].preferWriteNoCache {
+		t.Fatal("internal volume file should not enable F_NOCACHE")
+	}
+	p0 := bytes.Repeat([]byte{0x44}, pieceLen)
+	if err := st.WriteBlock(0, 0, p0); err != nil {
+		t.Fatal(err)
+	}
+	w := st.files[0].writeHandle.Load()
+	if w == nil || w.noCache {
+		t.Fatalf("internal volume cached writer = %+v; want noCache=false", w)
+	}
+}
+
 func TestWriteNoCacheThresholdSelection(t *testing.T) {
 	if !writeNoCacheSupported {
 		t.Skip("F_NOCACHE write path is Darwin-only")
 	}
 
-	// Real 2 MiB file with 1 MiB pieces: qualifies for F_NOCACHE.
+	prevAll := writeNoCacheAllVolumes
+	writeNoCacheAllVolumes = true
+	t.Cleanup(func() { writeNoCacheAllVolumes = prevAll })
+
+	// Real 2 MiB file with 1 MiB pieces: qualifies for F_NOCACHE on external volumes.
 	const pieceLen = 1 << 20
 	const fileLen = 2 << 20
 	dir := t.TempDir()
@@ -110,12 +145,14 @@ func TestWriteNoCacheConcurrentWrites(t *testing.T) {
 		t.Skip("F_NOCACHE write path is Darwin-only")
 	}
 
-	prevPiece, prevFile := writeNoCacheMinPieceLen, writeNoCacheMinFileLen
+	prevPiece, prevFile, prevAll := writeNoCacheMinPieceLen, writeNoCacheMinFileLen, writeNoCacheAllVolumes
 	writeNoCacheMinPieceLen = 4096
 	writeNoCacheMinFileLen = 4096
+	writeNoCacheAllVolumes = true
 	t.Cleanup(func() {
 		writeNoCacheMinPieceLen = prevPiece
 		writeNoCacheMinFileLen = prevFile
+		writeNoCacheAllVolumes = prevAll
 	})
 
 	const pieceLen = 4096

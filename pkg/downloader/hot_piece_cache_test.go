@@ -7,7 +7,6 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
-	"unsafe"
 
 	"sainttorrent/pkg/storage"
 	"sainttorrent/pkg/torrent"
@@ -71,7 +70,7 @@ func TestHotPieceCacheServesUploadWithoutDiskRead(t *testing.T) {
 	})
 
 	got := make([]byte, BlockSize)
-	if err := sess.readUploadBlock(0, 0, got, true); err != nil {
+	if err := sess.readUploadBlock(0, 0, got); err != nil {
 		t.Fatalf("readUploadBlock: %v", err)
 	}
 	if !bytes.Equal(got, pieces[0][:BlockSize]) {
@@ -88,12 +87,12 @@ func TestHotPieceCacheServesUploadWithoutDiskRead(t *testing.T) {
 	}
 }
 
-func TestHotPieceCacheEvictsOldestAtBudget(t *testing.T) {
+func TestHotPieceCacheClockEvictsUnreferencedAtBudget(t *testing.T) {
 	const pieceLen = 16 * 1024
 	prevLimit := hotPieceCacheLimit.Swap(2 * pieceLen)
 	t.Cleanup(func() { hotPieceCacheLimit.Store(prevLimit) })
 
-	sess, st, pieces := newDiskBackedTestSession(t, pieceLen, 3)
+	sess, st, pieces := newDiskBackedTestSession(t, pieceLen, 4)
 
 	// Insert piece 0 and piece 1 (fills 2-piece budget).
 	for _, idx := range []int{0, 1} {
@@ -107,13 +106,14 @@ func TestHotPieceCacheEvictsOldestAtBudget(t *testing.T) {
 		})
 	}
 
-	// Touch piece 0 so its lastUse advances ahead of piece 1.
+	// Reading piece 0 sets its CLOCK reference bit, giving it a second chance
+	// ahead of unreferenced piece 1.
 	got := make([]byte, BlockSize)
-	if err := sess.readUploadBlock(0, 0, got, true); err != nil {
+	if err := sess.readUploadBlock(0, 0, got); err != nil {
 		t.Fatal(err)
 	}
 
-	// Insert piece 2: must evict piece 1, keeping piece 0 and piece 2.
+	// Insert piece 2: CLOCK clears piece 0's reference bit and evicts piece 1.
 	bp := sess.getPieceBuf(pieceLen)
 	copy(*bp, pieces[2])
 	sess.processCompletedPiece(pieceWriteJob{
@@ -130,11 +130,11 @@ func TestHotPieceCacheEvictsOldestAtBudget(t *testing.T) {
 		t.Fatal("newly inserted piece 2 was not cached")
 	}
 	if hotPieces.readBlock(sess.hotCacheID, 1, 0, got) {
-		t.Fatal("oldest piece 1 should have been evicted")
+		t.Fatal("unreferenced piece 1 should have been evicted")
 	}
 
 	// Evicted piece 1 falls back cleanly to Storage.ReadBlock.
-	if err := sess.readUploadBlock(1, 0, got, true); err != nil {
+	if err := sess.readUploadBlock(1, 0, got); err != nil {
 		t.Fatal(err)
 	}
 	if !bytes.Equal(got, pieces[1]) {
@@ -143,6 +143,52 @@ func TestHotPieceCacheEvictsOldestAtBudget(t *testing.T) {
 	if st.reads.Load() != 1 {
 		t.Fatalf("Storage.ReadBlock calls = %d; want 1", st.reads.Load())
 	}
+
+	// Re-inserting an existing key updates cleanly without corrupting the ring.
+	bp2 := sess.getPieceBuf(pieceLen)
+	copy(*bp2, pieces[2])
+	if !hotPieces.put(sess, 2, *bp2, bp2) {
+		t.Fatal("re-inserting piece 2 failed")
+	}
+	bp3 := sess.getPieceBuf(pieceLen)
+	copy(*bp3, pieces[3])
+	if !hotPieces.put(sess, 3, *bp3, bp3) {
+		t.Fatal("inserting piece 3 failed")
+	}
+	if !hotPieces.readBlock(sess.hotCacheID, 3, 0, got) || !bytes.Equal(got, pieces[3]) {
+		t.Fatal("piece 3 not readable after CLOCK eviction")
+	}
+}
+
+func TestHotPieceCacheConcurrentReadsAndEvictions(t *testing.T) {
+	const pieceLen = 16 * 1024
+	prevLimit := hotPieceCacheLimit.Swap(4 * pieceLen)
+	t.Cleanup(func() { hotPieceCacheLimit.Store(prevLimit) })
+
+	sess, _, pieces := newDiskBackedTestSession(t, pieceLen, 12)
+	var wg sync.WaitGroup
+	for w := range 4 {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			buf := make([]byte, BlockSize)
+			for i := range 24 {
+				idx := (id*3 + i) % len(pieces)
+				if i%3 == 0 {
+					bp := sess.getPieceBuf(pieceLen)
+					copy(*bp, pieces[idx])
+					if !hotPieces.put(sess, int64(idx), *bp, bp) {
+						sess.putPieceBuf(bp)
+					}
+				} else if hotPieces.readBlock(sess.hotCacheID, int64(idx), 0, buf) {
+					if !bytes.Equal(buf, pieces[idx]) {
+						t.Errorf("corrupted bytes for piece %d", idx)
+					}
+				}
+			}
+		}(w)
+	}
+	wg.Wait()
 }
 
 func TestHotPieceCachePurgedOnStorageRepair(t *testing.T) {
@@ -165,119 +211,6 @@ func TestHotPieceCachePurgedOnStorageRepair(t *testing.T) {
 	sess.resetProgressAfterStorageRepair(1)
 	if hotPieces.readBlock(sess.hotCacheID, 0, 0, buf) {
 		t.Fatal("hot cache was not purged after storage repair")
-	}
-}
-
-type blockingReadStorage struct {
-	storage.Storage
-	inFlight    atomic.Int32
-	maxInFlight atomic.Int32
-	entered     chan struct{}
-	release     chan struct{}
-}
-
-func (b *blockingReadStorage) ReadBlock(pieceIndex, offset int64, buf []byte) (int, error) {
-	cur := b.inFlight.Add(1)
-	for {
-		prev := b.maxInFlight.Load()
-		if cur <= prev || b.maxInFlight.CompareAndSwap(prev, cur) {
-			break
-		}
-	}
-	b.entered <- struct{}{}
-	<-b.release
-	b.inFlight.Add(-1)
-	return b.Storage.ReadBlock(pieceIndex, offset, buf)
-}
-
-func TestUploadReadGateBoundsColdReadsWhileDownloading(t *testing.T) {
-	const pieceLen = 16 * 1024
-	base, err := storage.NewFileStorage(t.TempDir(), []storage.FileInfo{{Path: "data.bin", Length: pieceLen}}, pieceLen)
-	if err != nil {
-		t.Fatal(err)
-	}
-	data := bytes.Repeat([]byte{0x5a}, pieceLen)
-	if err := base.WriteBlock(0, 0, data); err != nil {
-		t.Fatal(err)
-	}
-	blocker := &blockingReadStorage{
-		Storage: base,
-		entered: make(chan struct{}, 8),
-		release: make(chan struct{}),
-	}
-	tor := &torrent.Torrent{
-		Name:        "data.bin",
-		InfoHash:    sha1.Sum([]byte(t.Name())),
-		PieceLength: pieceLen,
-		PieceHashes: [][20]byte{sha1.Sum(data)},
-		Files:       []torrent.File{{Path: []string{"data.bin"}, Length: pieceLen}},
-	}
-	sess, err := NewSession(tor, blocker, [20]byte{}, 0, base.BaseDir())
-	if err != nil {
-		_ = base.Close()
-		t.Fatal(err)
-	}
-	defer sess.Close()
-
-	// While downloading, only uploadDiskReadConcurrencyWhileDownloading cold
-	// reads may enter Storage.ReadBlock concurrently.
-	const callers = 5
-	var wg sync.WaitGroup
-	for range callers {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			buf := make([]byte, BlockSize)
-			if err := sess.readUploadBlock(0, 0, buf, true); err != nil {
-				t.Errorf("readUploadBlock: %v", err)
-			}
-		}()
-	}
-
-	for range uploadDiskReadConcurrencyWhileDownloading {
-		select {
-		case <-blocker.entered:
-		case <-time.After(2 * time.Second):
-			t.Fatal("timed out waiting for gated readers to enter ReadBlock")
-		}
-	}
-	select {
-	case <-blocker.entered:
-		t.Fatal("more cold readers entered ReadBlock than uploadDiskReadConcurrencyWhileDownloading")
-	case <-time.After(30 * time.Millisecond):
-	}
-	close(blocker.release)
-	wg.Wait()
-
-	if got := blocker.maxInFlight.Load(); got != uploadDiskReadConcurrencyWhileDownloading {
-		t.Fatalf("max concurrent cold reads while downloading = %d; want %d", got, uploadDiskReadConcurrencyWhileDownloading)
-	}
-
-	// Once completed (downloading=false), all callers enter ReadBlock ungated.
-	blocker.maxInFlight.Store(0)
-	blocker.entered = make(chan struct{}, callers)
-	blocker.release = make(chan struct{})
-	for range callers {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			buf := make([]byte, BlockSize)
-			if err := sess.readUploadBlock(0, 0, buf, false); err != nil {
-				t.Errorf("readUploadBlock seeding: %v", err)
-			}
-		}()
-	}
-	for range callers {
-		select {
-		case <-blocker.entered:
-		case <-time.After(2 * time.Second):
-			t.Fatal("seeding readers should not be gated")
-		}
-	}
-	close(blocker.release)
-	wg.Wait()
-	if got := blocker.maxInFlight.Load(); got != callers {
-		t.Fatalf("max concurrent reads while seeding = %d; want %d", got, callers)
 	}
 }
 
@@ -317,16 +250,5 @@ func TestShouldFlushOnTickThrottlesActiveHintsOnly(t *testing.T) {
 	sess.mu.Unlock()
 	if !sess.shouldFlushOnTick(time.Now()) {
 		t.Fatal("quiescent durable checkpoint should not be throttled")
-	}
-}
-
-func TestHotPieceCacheAtomicsAreAligned(t *testing.T) {
-	c := &hotPieceCache{}
-	if addr := uintptr(unsafe.Pointer(&c.clock)); addr%8 != 0 {
-		t.Fatalf("hotPieceCache.clock is not 64-bit aligned: %#x", addr)
-	}
-	e := &hotPieceEntry{}
-	if addr := uintptr(unsafe.Pointer(&e.lastUse)); addr%8 != 0 {
-		t.Fatalf("hotPieceEntry.lastUse is not 64-bit aligned: %#x", addr)
 	}
 }
