@@ -173,12 +173,14 @@ func (s *Session) pieceWriteWorker() {
 // feeding peer; on a storage repair it resets progress; otherwise it marks the piece
 // complete (which persists fast-resume state and advertises Have).
 func (s *Session) processCompletedPiece(job pieceWriteJob) {
-	// Return the pooled assembly buffer once the piece is verified and written. The
-	// worker fully owns job.data, and neither sha1.Sum, WriteBlock, nor sendResult
-	// retain it past this call, so a single deferred Put covers every exit path.
-	if job.pieceBuf != nil {
-		defer s.putPieceBuf(job.pieceBuf)
-	}
+	// Return the pooled assembly buffer once the piece is verified and written,
+	// unless ownership was transferred to the hot-piece read cache.
+	pieceBuf := job.pieceBuf
+	defer func() {
+		if pieceBuf != nil {
+			s.putPieceBuf(pieceBuf)
+		}
+	}()
 
 	// Drop the write if the session is shutting down: the piece will be re-fetched on
 	// the next run, and a late state persist must not resurrect a .state file a remove
@@ -228,6 +230,23 @@ func (s *Session) processCompletedPiece(job pieceWriteJob) {
 	err := s.Storage.WriteBlock(job.index, 0, job.data)
 	switch {
 	case err == nil:
+		// Keep freshly verified bytes in the bounded hot-piece cache before
+		// advertising Have so immediate upload requests from leechers hit RAM
+		// instead of issuing random 16 KiB preads against the download volume.
+		if pieceBuf != nil {
+			s.mu.RLock()
+			closing := s.closing || s.closed
+			s.mu.RUnlock()
+			if !closing && hotPieces.put(s, job.index, job.data, pieceBuf) {
+				pieceBuf = nil
+				s.mu.RLock()
+				closedAfterPut := s.closing || s.closed
+				s.mu.RUnlock()
+				if closedAfterPut {
+					hotPieces.purgeSession(s.hotCacheID)
+				}
+			}
+		}
 		s.markPieceCompleted(job.index)
 		s.logSessionEvent(logging.LevelDebug, "piece_verified",
 			logging.Int64("piece", job.index),
@@ -677,6 +696,13 @@ func (s *Session) WaitVerified() {
 	}
 }
 
+// stateHintPersistInterval bounds how often an actively downloading session
+// writes a non-durable fast-resume hint to disk, avoiding 1 Hz temp-file and
+// rename metadata churn on slow external volumes. Quiescent durable checkpoints
+// (pause, completion, verification finish, shutdown) still flush immediately,
+// and deferred durable checkpoints still retry on every 1 s tick.
+var stateHintPersistInterval = 5 * time.Second
+
 // statePersistLoop runs in a dedicated background goroutine, checking for dirty state
 // and flushing it to disk periodically.
 func (s *Session) statePersistLoop() {
@@ -685,6 +711,7 @@ func (s *Session) statePersistLoop() {
 	ticker := time.NewTicker(1 * time.Second)
 	defer ticker.Stop()
 
+	var lastHintFlush time.Time
 	for {
 		select {
 		case <-s.ctx.Done():
@@ -692,11 +719,29 @@ func (s *Session) statePersistLoop() {
 			return
 		case <-s.stateFlushCh:
 			s.flushState()
+			lastHintFlush = time.Now()
 		case <-ticker.C:
-			s.flushState()
+			if s.shouldFlushOnTick(lastHintFlush) {
+				s.flushState()
+				lastHintFlush = time.Now()
+			}
 			s.writeBehind()
 		}
 	}
+}
+
+func (s *Session) shouldFlushOnTick(lastHintFlush time.Time) bool {
+	s.mu.RLock()
+	if s.Storage == nil || !s.stateDirty {
+		s.mu.RUnlock()
+		return false
+	}
+	quiescent := !s.verifying && (s.isCompletedLocked() || s.paused || s.closing)
+	s.mu.RUnlock()
+	if quiescent {
+		return true
+	}
+	return lastHintFlush.IsZero() || time.Since(lastHintFlush) >= stateHintPersistInterval
 }
 
 // writeBehind lets the storage push out what was written since the last tick.
@@ -1022,6 +1067,7 @@ func (s *Session) markPieceCompleted(index int64) {
 }
 
 func (s *Session) resetProgressAfterStorageRepair(index int64) {
+	hotPieces.purgeSession(s.hotCacheID)
 	s.mu.Lock()
 	for i := range s.PieceStates {
 		s.PieceStates[i] = PieceEmpty

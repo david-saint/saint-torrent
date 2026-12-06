@@ -126,6 +126,28 @@ func NewStorage(baseDir string, files []FileInfo, pieceLength int64) (Storage, e
 	return st, nil
 }
 
+// cachedWriter pairs a cached O_RDWR handle with whether F_NOCACHE is active on
+// it. Storing them together in one atomic pointer ensures reader() and writer()
+// observe a consistent pair without taking a lock.
+type cachedWriter struct {
+	file    *os.File
+	noCache bool
+}
+
+// Minimum torrent piece length and payload file length for enabling F_NOCACHE
+// on Darwin external-volume write handles (volumeGuard != nil). On external USB
+// drives, large uncached writes (>= 1 MiB) hit full device bandwidth while
+// avoiding multi-GB page-cache backlogs and periodic fsync stalls; internal
+// NVMe volumes, small pieces, and tiny files stay buffered so OS write
+// coalescing and parallel page-cache bursts remain intact. Vars so tests can
+// exercise the path on t.TempDir() and with small fixtures; treat as constants
+// in production.
+var (
+	writeNoCacheMinPieceLen int64 = 1 << 20
+	writeNoCacheMinFileLen  int64 = 1 << 20
+	writeNoCacheAllVolumes        = false
+)
+
 // fileLayout holds a file's byte range within the torrent plus lazily-opened,
 // cached read and write handles. Paths are validated once and every operation is
 // anchored to downloadRoot, so a later symlink swap cannot redirect payload I/O.
@@ -167,16 +189,25 @@ type fileLayout struct {
 	rmu        sync.Mutex
 	readHandle atomic.Pointer[os.File]
 
+	// preferWriteNoCache is set at construction when this file qualifies for
+	// uncached writes (Darwin, large pieces and large files).
+	preferWriteNoCache bool
+
 	// writeHandle is an O_RDWR handle opened (and, if the file vanished or was
 	// resized, repaired) on first write and reused for every subsequent block write
 	// of this file — the write-side analogue of readHandle, eliminating the
 	// open/stat/close syscall churn per completed piece on the download path. Reads
-	// reuse it too where readsShareWriteHandle allows, which keeps a file being
-	// downloaded and verified to one descriptor. Set and cleared under wmu.
-	// Invalidated on eviction and Close, and when a periodic check finds that the
-	// file it was opened on is no longer the one at path (see writer).
+	// reuse it too where readsShareWriteHandle allows and F_NOCACHE is off, which
+	// keeps a file being downloaded and verified to one descriptor without making
+	// seed reads bypass the page cache. Set and cleared under wmu. Invalidated on
+	// eviction and Close, and when a periodic check finds that the file it was
+	// opened on is no longer the one at path (see writer).
 	wmu         sync.Mutex
-	writeHandle atomic.Pointer[os.File]
+	writeHandle atomic.Pointer[cachedWriter]
+	// writeIOMu serializes uncached WriteAt calls on this file so concurrent piece
+	// workers do not pile multiple OS threads onto the same kernel vnode lock
+	// while keeping multi-file writes and SHA-1 hashing fully parallel.
+	writeIOMu sync.Mutex
 	// writerChecked is the storageClock time writeHandle was last opened or
 	// checked against the file at path.
 	writerChecked atomic.Int64
@@ -208,9 +239,9 @@ func (f *fileLayout) reader() (*os.File, error) {
 		return h, nil
 	}
 	if readsShareWriteHandle {
-		if h := f.writeHandle.Load(); h != nil {
+		if w := f.writeHandle.Load(); w != nil && !w.noCache {
 			f.touch()
-			return h, nil
+			return w.file, nil
 		}
 	}
 
@@ -221,9 +252,9 @@ func (f *fileLayout) reader() (*os.File, error) {
 		return h, nil
 	}
 	if readsShareWriteHandle {
-		if h := f.writeHandle.Load(); h != nil {
+		if w := f.writeHandle.Load(); w != nil && !w.noCache {
 			f.rmu.Unlock()
-			return h, nil
+			return w.file, nil
 		}
 	}
 	h, err := f.openReaderLocked()
@@ -305,25 +336,25 @@ func storageClock() int64 {
 // reporting success. So at most once per writeHandleRecheckInterval a cache hit
 // checks that the handle still is the full-length file at f.path, and otherwise
 // drops it and reopens, which repairs the file and reports repaired=true.
-func (f *fileLayout) writer() (*os.File, bool, error) {
-	if h := f.writeHandle.Load(); h != nil {
+func (f *fileLayout) writer() (*cachedWriter, bool, error) {
+	if w := f.writeHandle.Load(); w != nil {
 		if f.recheckDue() {
-			switch f.checkCachedWriter(h) {
+			switch f.checkCachedWriter(w.file) {
 			case writerStale:
-				return f.reopenWriter(h, true)
+				return f.reopenWriter(w, true)
 			case writerClosed:
-				return f.reopenWriter(h, false)
+				return f.reopenWriter(w, false)
 			}
 		}
 		f.touch()
-		return h, false, nil
+		return w, false, nil
 	}
 
 	f.wmu.Lock()
-	if h := f.writeHandle.Load(); h != nil {
+	if w := f.writeHandle.Load(); w != nil {
 		f.touch()
 		f.wmu.Unlock()
-		return h, false, nil
+		return w, false, nil
 	}
 	return f.openAndCacheWriterUnlock()
 }
@@ -384,7 +415,7 @@ func (f *fileLayout) checkCachedWriter(h *os.File) writerState {
 // When stale is true, the file changed underneath the handle, so any cached
 // read handle is also dropped and repaired is reported even if the replacement
 // file was already at least f.length bytes long.
-func (f *fileLayout) reopenWriter(expected *os.File, stale bool) (*os.File, bool, error) {
+func (f *fileLayout) reopenWriter(expected *cachedWriter, stale bool) (*cachedWriter, bool, error) {
 	f.wmu.Lock()
 	if cur := f.writeHandle.Load(); cur != nil && cur != expected {
 		f.touch()
@@ -395,31 +426,33 @@ func (f *fileLayout) reopenWriter(expected *os.File, stale bool) (*os.File, bool
 	if stale {
 		f.invalidateReader()
 	}
-	h, repaired, err := f.openAndCacheWriterUnlock()
+	w, repaired, err := f.openAndCacheWriterUnlock()
 	if err != nil {
 		return nil, false, err
 	}
-	return h, repaired || stale, nil
+	return w, repaired || stale, nil
 }
 
 // openAndCacheWriterUnlock opens (and if needed repairs) the write handle,
 // caches it, releases wmu, and enforces the global handle budget. Caller must
 // hold wmu.
-func (f *fileLayout) openAndCacheWriterUnlock() (*os.File, bool, error) {
+func (f *fileLayout) openAndCacheWriterUnlock() (*cachedWriter, bool, error) {
 	h, repaired, err := f.openWriterLocked()
 	if err != nil {
 		f.wmu.Unlock()
 		return nil, false, err
 	}
+	noCache := f.preferWriteNoCache && enableWriteNoCache(h)
+	w := &cachedWriter{file: h, noCache: noCache}
 	// The open just checked the file, so the next check is a full interval away.
 	f.writerChecked.Store(storageClock())
-	f.writeHandle.Store(h)
+	f.writeHandle.Store(w)
 	evictNow := fileHandles.acquire(f)
 	f.wmu.Unlock()
 	if evictNow {
 		fileHandles.evictOverrun()
 	}
-	return h, repaired, nil
+	return w, repaired, nil
 }
 
 // openWriterLocked opens, and if needed repairs, the file for writing. The
@@ -481,11 +514,11 @@ func (f *fileLayout) tryInvalidateWriter() bool {
 }
 
 func (f *fileLayout) invalidateWriterLocked() bool {
-	h := f.writeHandle.Swap(nil)
-	if h == nil {
+	w := f.writeHandle.Swap(nil)
+	if w == nil {
 		return false
 	}
-	closeCachedHandle(h)
+	closeCachedHandle(w.file)
 	fileHandles.release(f)
 	return true
 }
@@ -682,13 +715,14 @@ func NewFileStorage(baseDir string, files []FileInfo, pieceLength int64) (*FileS
 		}
 
 		layout := &fileLayout{
-			index:        len(layouts),
-			path:         file.Path,
-			downloadRoot: downloadRoot,
-			volumeGuard:  volumeGuard,
-			length:       file.Length,
-			startOffset:  currentOffset,
-			endOffset:    currentOffset + file.Length,
+			index:              len(layouts),
+			path:               file.Path,
+			downloadRoot:       downloadRoot,
+			volumeGuard:        volumeGuard,
+			length:             file.Length,
+			startOffset:        currentOffset,
+			endOffset:          currentOffset + file.Length,
+			preferWriteNoCache: writeNoCacheSupported && (volumeGuard != nil || writeNoCacheAllVolumes) && pieceLength >= writeNoCacheMinPieceLen && file.Length >= writeNoCacheMinFileLen,
 		}
 		layouts = append(layouts, layout)
 		currentOffset += file.Length
@@ -1033,8 +1067,9 @@ func (s *FileStorage) WriteBlock(pieceIndex int64, offset int64, data []byte) er
 // reporting whether opening that handle had to repair the file. The caller
 // holds s.mu, shared or exclusive.
 func (s *FileStorage) writeFileAt(file *fileLayout, data []byte, fileOffset int64) (repaired bool, err error) {
+	var noCache bool
 	for attempt := 0; ; attempt++ {
-		f, fileRepaired, err := file.writer()
+		w, fileRepaired, err := file.writer()
 		if err != nil {
 			return repaired, fmt.Errorf("failed to open file %s for writing: %w", file.path, err)
 		}
@@ -1047,7 +1082,15 @@ func (s *FileStorage) writeFileAt(file *fileLayout, data []byte, fileOffset int6
 			return repaired, ErrStorageClosed
 		}
 
-		n, err := f.WriteAt(data, fileOffset)
+		noCache = w.noCache
+		var n int
+		if noCache {
+			file.writeIOMu.Lock()
+			n, err = w.file.WriteAt(data, fileOffset)
+			file.writeIOMu.Unlock()
+		} else {
+			n, err = w.file.WriteAt(data, fileOffset)
+		}
 		if err != nil {
 			if s.retryClosedHandle(err, attempt) {
 				continue
@@ -1062,9 +1105,12 @@ func (s *FileStorage) writeFileAt(file *fileLayout, data []byte, fileOffset int6
 
 	// Defer the mtime refresh and the flush to the persistence paths: mark the
 	// file dirty rather than paying a stat or fsync syscall on every completed
-	// piece. Both paths are infrequent and off the block path.
+	// piece. Both paths are infrequent and off the block path. Uncached writes
+	// already bypassed the page cache, so they skip pushDirty (no 1 s write-behind
+	// fsync storm) while still marking dirtySync for the authoritative checkpoint
+	// F_FULLFSYNC on pause, completion, or shutdown.
 	s.mtMu.Lock()
-	s.markDirtyLocked(file, dirtyMeta|dirtySync)
+	s.markDirtyWithPushLocked(file, dirtyMeta|dirtySync, !noCache)
 	s.allCreated = false
 	s.mtMu.Unlock()
 	return repaired, nil
@@ -1227,14 +1273,18 @@ type resumeFileEntry struct {
 }
 
 // markDirtyLocked records dirty flags on file and updates the incremental hint
-// tracking sets. The caller must hold mtMu.
+// and write-behind tracking sets. The caller must hold mtMu.
 func (s *FileStorage) markDirtyLocked(file *fileLayout, flags dirtyState) {
+	s.markDirtyWithPushLocked(file, flags, true)
+}
+
+func (s *FileStorage) markDirtyWithPushLocked(file *fileLayout, flags dirtyState, needsPush bool) {
 	prev := s.dirty[file]
 	s.dirty[file] = prev | flags
 	if flags&dirtySync != 0 && prev&dirtySync == 0 && file.index < len(s.syncDirty) {
 		s.syncDirty[file.index] = true
 	}
-	if flags&dirtySync != 0 && file.index < len(s.pushDirty) {
+	if needsPush && flags&dirtySync != 0 && file.index < len(s.pushDirty) {
 		s.pushDirty[file.index] = true
 	}
 	if flags&dirtyMeta != 0 && prev&dirtyMeta == 0 {
