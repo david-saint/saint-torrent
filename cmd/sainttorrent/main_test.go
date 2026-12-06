@@ -1,6 +1,8 @@
 package main
 
 import (
+	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -1531,6 +1533,12 @@ func TestCustomConfigSingleInstance(t *testing.T) {
 		}
 		defer listener.Close()
 
+		if readyPath := os.Getenv("PRIMARY_READY_FILE"); readyPath != "" {
+			if err := os.WriteFile(readyPath, []byte("ready"), 0644); err != nil {
+				os.Exit(5)
+			}
+		}
+
 		// Accept one connection, read the payload, write it to the output file, and respond "ok"
 		conn, err := listener.Accept()
 		if err != nil {
@@ -1559,6 +1567,9 @@ func TestCustomConfigSingleInstance(t *testing.T) {
 		resp := socketResponse{Status: "ok", Message: "handled"}
 		respBytes, _ := json.Marshal(resp)
 		_ = writeFrame(conn, respBytes)
+		_ = conn.Close()
+		_ = listener.Close()
+		_ = lockFile.Close()
 		os.Exit(0)
 	}
 
@@ -1583,28 +1594,64 @@ func TestCustomConfigSingleInstance(t *testing.T) {
 	_ = os.MkdirAll(dir1, 0700)
 	_ = os.MkdirAll(dir2, 0700)
 
+	readyFile := filepath.Join(tmpDir, "primary.ready")
 	outFile := filepath.Join(tmpDir, "received.json")
 
-	// 1. Start primary process
-	cmdPrimary := exec.Command(os.Args[0], "-test.run=TestCustomConfigSingleInstance")
+	// 1. Start primary process and wait deterministically until it holds the
+	// lock and has bound the IPC socket. A fixed sleep races with cold -race
+	// binary startup on Windows, letting the secondary win the lock and launch
+	// the full app until the test timeout fires.
+	var primaryOut bytes.Buffer
+	cmdPrimary := exec.Command(os.Args[0], "-test.run=^TestCustomConfigSingleInstance$")
 	cmdPrimary.Env = append(os.Environ(),
 		"BE_SINGLE_INSTANCE_PRIMARY=1",
 		"SAINTTORRENT_IPC_DIR="+ipcDir,
 		"PRIMARY_CONFIG_DIR="+dir1,
+		"PRIMARY_READY_FILE="+readyFile,
 		"PRIMARY_OUT_FILE="+outFile,
 	)
+	cmdPrimary.Stdout = &primaryOut
+	cmdPrimary.Stderr = &primaryOut
 	if err := cmdPrimary.Start(); err != nil {
 		t.Fatalf("failed to start primary: %v", err)
 	}
+	var primaryErr error
+	primaryFinished := make(chan struct{})
+	go func() {
+		primaryErr = cmdPrimary.Wait()
+		close(primaryFinished)
+	}()
 	defer func() {
-		_ = cmdPrimary.Process.Kill()
+		select {
+		case <-primaryFinished:
+		default:
+			_ = cmdPrimary.Process.Kill()
+			<-primaryFinished
+		}
 	}()
 
-	time.Sleep(100 * time.Millisecond)
+	readyDeadline := time.NewTimer(30 * time.Second)
+	defer readyDeadline.Stop()
+	readyTicker := time.NewTicker(10 * time.Millisecond)
+	defer readyTicker.Stop()
+	for {
+		if _, err := os.Stat(readyFile); err == nil {
+			break
+		}
+		select {
+		case <-primaryFinished:
+			t.Fatalf("primary process exited before becoming ready: %v. Output:\n%s", primaryErr, primaryOut.String())
+		case <-readyDeadline.C:
+			t.Fatalf("timed out waiting for primary process to acquire lock and bind IPC socket")
+		case <-readyTicker.C:
+		}
+	}
 
 	// 2. Start secondary process running the actual main()!
 	// It should fail to lock, connect to the socket, forward the item, get "ok", and exit 0.
-	cmdSecondary := exec.Command(os.Args[0], "-test.run=TestCustomConfigSingleInstance")
+	secCtx, secCancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer secCancel()
+	cmdSecondary := exec.CommandContext(secCtx, os.Args[0], "-test.run=^TestCustomConfigSingleInstance$")
 	cmdSecondary.Env = append(os.Environ(),
 		"BE_SINGLE_INSTANCE_SECONDARY=1",
 		"SAINTTORRENT_IPC_DIR="+ipcDir,
@@ -1615,6 +1662,15 @@ func TestCustomConfigSingleInstance(t *testing.T) {
 	out, err := cmdSecondary.CombinedOutput()
 	if err != nil {
 		t.Fatalf("secondary process failed: %v. Output:\n%s", err, string(out))
+	}
+
+	select {
+	case <-primaryFinished:
+		if primaryErr != nil {
+			t.Fatalf("primary process failed: %v. Output:\n%s", primaryErr, primaryOut.String())
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatalf("timed out waiting for primary process to exit after handling request")
 	}
 
 	var data []byte
