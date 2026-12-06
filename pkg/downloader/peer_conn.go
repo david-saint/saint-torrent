@@ -2145,6 +2145,12 @@ func (s *Session) runPeerMessageLoop(client *peer.Client, conn net.Conn, peerAdd
 				lastActiveAt = time.Now()
 			}
 		}()
+		downloading := false
+		if len(uploadQueue) > 0 && s.uploadDiskReadGate != nil {
+			s.mu.RLock()
+			downloading = !s.isCompletedLocked()
+			s.mu.RUnlock()
+		}
 		for len(uploadQueue) > 0 {
 			r := uploadQueue[0]
 			reserved, retryAfter, refund := s.reserveUploadWithRefund(int(r.length))
@@ -2159,7 +2165,7 @@ func (s *Session) runPeerMessageLoop(client *peer.Client, conn net.Conn, peerAdd
 			// recycled — the seed hot path allocates nothing (issue #55).
 			bufPtr := s.getUploadBlockBuf()
 			buf := (*bufPtr)[:r.length]
-			if _, err := s.Storage.ReadBlock(r.index, r.begin, buf); err != nil {
+			if err := s.readUploadBlock(r.index, r.begin, buf, downloading); err != nil {
 				// Shouldn't happen for a completed piece, but if the read fails don't
 				// leak the reserved tokens; tell a fast peer the request is dead so its
 				// per-request accounting stays consistent, then drop it.

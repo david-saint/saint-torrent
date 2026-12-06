@@ -188,6 +188,13 @@ type Session struct {
 	pieceWriteCh   chan pieceWriteJob
 	pieceWriteOnce sync.Once
 
+	// hotCacheID keys this session's entries in the process-wide hotPieces read
+	// cache (see hot_piece_cache.go). uploadDiskReadGate bounds concurrent cold
+	// disk reads on the upload path while the torrent is still downloading so
+	// random 16 KiB seed reads do not starve active piece writes on slow volumes.
+	hotCacheID         uint64
+	uploadDiskReadGate chan struct{}
+
 	// pieceBufPool recycles full-piece assembly buffers so a completed piece no
 	// longer costs a fresh allocation on the peer hot path; the write worker returns
 	// each buffer once the piece is written. uploadBlockPool recycles the block-sized
@@ -444,6 +451,8 @@ func newSession(tor *torrent.Torrent, st storage.Storage, peerID [20]byte, port 
 		pauseStateCh:        make(chan struct{}),
 		filePriorities:      priorities,
 		padMask:             mask,
+		hotCacheID:          nextHotPieceSessionID.Add(1),
+		uploadDiskReadGate:  make(chan struct{}, uploadDiskReadConcurrencyWhileDownloading),
 		DownloadLimiter:     NewRateLimiter(0), // unlimited by default
 		UploadLimiter:       NewRateLimiter(0), // unlimited by default
 		metadataMode:        metadataMode,
@@ -840,6 +849,7 @@ func (s *Session) Close() {
 	if storageToClose != nil {
 		_ = storageToClose.Close()
 	}
+	hotPieces.purgeSession(s.hotCacheID)
 
 	// Reclaim a verification slot held by a wedged VerifyPiece (outside any lock).
 	if gateRelease != nil {
