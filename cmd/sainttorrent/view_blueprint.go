@@ -541,17 +541,22 @@ func renderListBlueprint(m *model) string {
 	if m.flash != "" {
 		head.WriteString(g + st.Warn.Render(truncateRight(sanitizeText(m.flash), bw)) + "\n")
 	}
-	help := renderHelp([][2]string{
+	help := renderHelp(withListSequenceKey([][2]string{
 		{"↑/↓", "Select"}, {"pgup/pgdn", "Page"},
 		{"enter", "Details"}, {"space", spaceActionHelp}, {"o", "Open"}, {"a", "Add"},
 		{"d", "Down"}, {"u", "Up"}, {"x", "Delete"}, {"X", "Delete+Files"}, {"t", "Theme"}, {"q", "Quit"},
-	}, listHelpColumns, st, m.width)
+	}, m), listHelpColumns, st, m.width)
 
 	var sb strings.Builder
 	sb.WriteString(prefix)
 	if len(m.rows) > 0 {
-		// Each row renders 2 lines plus 1 separator rule between adjacent rows (<= 3 lines/item).
-		capacity := dashboardCapacity(m.height, prefix, head.String(), help, 3, len(m.rows))
+		// Each row renders 2 lines plus 1 separator rule between adjacent rows
+		// (<= 3 lines/item); a plan adds a note line.
+		linesPer := 3
+		if anySequenced(m.rows) {
+			linesPer = 4
+		}
+		capacity := dashboardCapacity(m.height, prefix, head.String(), help, linesPer, len(m.rows))
 		start, end := visibleSessionRange(len(m.rows), m.selectedIdx, capacity)
 		for i := start; i < end; i++ {
 			if i > start {
@@ -665,6 +670,9 @@ func blueprintRow(m *model, st styles, col listLayout, selected bool, row sessio
 	var out strings.Builder
 	out.WriteString(g + bpFrameLine(st, line1.String(), bw, selected) + "\n")
 	out.WriteString(g + bpFrameLine(st, line2, bw, selected) + "\n")
+	if note := sequenceRowNote(st, row.seq, innerW-2); note != "" {
+		out.WriteString(g + bpFrameLine(st, "  "+note, bw, selected) + "\n")
+	}
 	return out.String()
 }
 
@@ -887,6 +895,15 @@ func renderDetailsBlueprint(m *model) string {
 		sb.WriteString(g + bpRule(st, bw, "├", "─", "┤") + "\n")
 	}
 
+	// SEQUENCE // episode batches
+	if title, lines := sequenceDetailLines(st, d.seq, innerW); title != "" {
+		sb.WriteString(g + bpFrameLine(st, title, bw, false) + "\n")
+		for _, l := range lines {
+			sb.WriteString(g + bpFrameLine(st, l, bw, false) + "\n")
+		}
+		sb.WriteString(g + bpRule(st, bw, "├", "─", "┤") + "\n")
+	}
+
 	// SEC A-A // ACTIVE PEER SCHEMATIC (rendered before the piece matrix so peers
 	// remain immediately visible on the first screen even for large torrents).
 	sb.WriteString(bpRenderPeersSection(st, row, active, bw, g))
@@ -902,11 +919,11 @@ func renderDetailsBlueprint(m *model) string {
 	if m.flash != "" {
 		sb.WriteString(g + st.Warn.Render(truncateRight(sanitizeText(m.flash), bw)) + "\n")
 	}
-	sb.WriteString(renderHelp([][2]string{
+	sb.WriteString(renderHelp(withSequenceKeys([][2]string{
 		{"↑/↓", "Scroll"}, {"pgup/pgdn", "Page"},
 		{"esc", "Back"}, {"space", spaceActionHelp}, {"f", "Files"}, {"o", "Open"},
 		{"x", "Delete"}, {"X", "Delete+Files"}, {"t", "Theme"}, {"q", "Quit"},
-	}, helpColumns, st, m.width))
+	}, d), helpColumns, st, m.width))
 	sb.WriteString("\n")
 	return sb.String()
 }

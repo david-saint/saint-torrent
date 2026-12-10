@@ -44,20 +44,27 @@ func renderListDracula(m *model) string {
 	if m.flash != "" {
 		head.WriteString(g + st.Warn.Render(truncateRight(sanitizeText(m.flash), bw)) + "\n")
 	}
-	help := renderHelp([][2]string{
+	help := renderHelp(withListSequenceKey([][2]string{
 		{"↑/↓", "Select"}, {"pgup/pgdn", "Page"},
 		{"enter", "Details"}, {"space", spaceActionHelp}, {"o", "Open Folder"},
 		{"a", "Add"}, {"d", "Down Limit"}, {"u", "Up Limit"},
 		{"x", "Delete Task"}, {"X", "Delete Task & Files"}, {"t", "Theme"}, {"q", "Quit"},
-	}, listHelpColumns, st, m.width)
+	}, m), listHelpColumns, st, m.width)
 
 	var sb strings.Builder
 	sb.WriteString(prefix)
 	if len(m.rows) > 0 {
-		capacity := dashboardCapacity(m.height, prefix, head.String(), help, 1, len(m.rows))
+		linesPer := 1
+		if anySequenced(m.rows) {
+			linesPer = 2 // a plan adds a note line under its row
+		}
+		capacity := dashboardCapacity(m.height, prefix, head.String(), help, linesPer, len(m.rows))
 		start, end := visibleSessionRange(len(m.rows), m.selectedIdx, capacity)
 		for i := start; i < end; i++ {
 			sb.WriteString(g + dracRow(st, col, i == m.selectedIdx, m.rows[i]) + "\n")
+			if note := sequenceRowNote(st, m.rows[i].seq, bw-4); note != "" {
+				sb.WriteString(g + "    " + note + "\n")
+			}
 		}
 	}
 	sb.WriteString(head.String())
@@ -235,6 +242,12 @@ func renderDetailsDracula(m *model) string {
 	sb.WriteString(card.Render(cardContent))
 	sb.WriteString("\n")
 
+	// The card's Width includes its padding.
+	if title, lines := sequenceDetailLines(st, d.seq, inner-st.Card.GetHorizontalPadding()); title != "" {
+		sb.WriteString(card.Render(title + "\n\n" + strings.Join(lines, "\n")))
+		sb.WriteString("\n")
+	}
+
 	var peers strings.Builder
 	peers.WriteString(st.Header.Render("Connected Peers:") + "\n")
 	active := d.peers
@@ -278,11 +291,11 @@ func renderDetailsDracula(m *model) string {
 	if m.flash != "" {
 		sb.WriteString(g + st.Warn.Render(truncateRight(sanitizeText(m.flash), bw)) + "\n")
 	}
-	sb.WriteString(renderHelp([][2]string{
+	sb.WriteString(renderHelp(withSequenceKeys([][2]string{
 		{"↑/↓", "Scroll"}, {"pgup/pgdn", "Page"},
 		{"esc", "Back"}, {"space", spaceActionHelp}, {"f", "Files"}, {"o", "Open Folder"},
 		{"x", "Delete Task"}, {"X", "Delete Task & Files"}, {"t", "Theme"}, {"q", "Quit"},
-	}, helpColumns, st, m.width))
+	}, d), helpColumns, st, m.width))
 	sb.WriteString("\n")
 	return sb.String()
 }

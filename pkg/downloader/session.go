@@ -306,6 +306,12 @@ type Session struct {
 	// One entry per Torrent.Files entry; a pad file's is always PrioritySkip.
 	filePriorities []FilePriority
 
+	// Episode batches (sequence.go): the plan driving filePriorities, a plan
+	// restored before metadata arrived, and the state derived from both.
+	sequence        *SequencePlan
+	pendingSequence *SequencePlan
+	seq             sequenceState
+
 	// padMask maps the torrent's BEP 47 pad ranges (nil without pad files). It
 	// is set with the torrent's metadata, under mu, and never modified; a peer
 	// loop copies the pointer into each piece it opens and reads it lock-free.
@@ -1183,6 +1189,7 @@ type SessionSnapshot struct {
 	UploadSpeed   float64 // rolling 1s upload rate, bytes/sec
 	UploadedBytes int64
 	LastError     error
+	Sequence      SequenceSummary // the episode plan, Active false without one
 }
 
 // Snapshot gathers this session's display state under a single read lock,
@@ -1201,6 +1208,7 @@ func (s *Session) Snapshot() SessionSnapshot {
 		UploadedBytes: s.Uploaded.Load(),
 		Status:        s.statusLocked(),
 		Completed:     s.isCompletedLocked(),
+		Sequence:      s.sequenceSummaryLocked(),
 	}
 	// Only a recheck of data the session already claims is reported as checking, the
 	// same condition statusLocked uses. The opportunistic full scan of a freshly
@@ -1628,6 +1636,15 @@ func (s *Session) onFilePriorityChangedLocked() {
 	s.recomputeNeededLocked()
 	s.recomputeStatsLocked()
 	s.broadcastPieceWaitersLocked()
+	// Wake every connection so newly wanted pieces are picked now, and so one
+	// that told its peer we were not interested (everything wanted was done)
+	// says it is again: a seed does not unchoke us otherwise. Priority changes
+	// are user actions or episode-plan steps, never per piece.
+	if len(s.neededPieces) > 0 {
+		for _, c := range s.activePeers {
+			c.Notify()
+		}
+	}
 }
 
 // RecomputeStats recomputes and updates the cached completion stats.
@@ -1996,6 +2013,8 @@ func (s *Session) onMetadataDownloaded(infoBytes []byte) (err error) {
 	s.applyResumeStateLocked(resume, resumeErr)
 	s.metadataCompleted = true
 	s.metadataMode = false
+	// An episode plan restored while the file list was unknown applies now.
+	s.installPendingSequenceLocked()
 	close(s.metadataCompletedCh)
 	// Wake every connection so it sends its bitfield and interest now (see
 	// runPeerMessageLoop): a seed that has sent all it will before we are

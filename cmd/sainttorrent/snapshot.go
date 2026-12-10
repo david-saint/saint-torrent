@@ -43,6 +43,7 @@ type sessionRow struct {
 	eta           string
 	uploadedBytes int64
 	lastErrText   string // bounded and sanitized once per tick, like name
+	seq           downloader.SequenceSummary
 }
 
 // detailSnapshot is the snapshot backing the detail view for the selected
@@ -58,6 +59,11 @@ type detailSnapshot struct {
 	seeders     int
 	leechers    int
 	completed   int
+	// seq is the episode plan with per-episode progress, built only for a
+	// sequenced torrent (it scans the planned files' pieces).
+	seq downloader.SequenceStatus
+	// multiFile offers the episode planner only where it can find episodes.
+	multiFile bool
 }
 
 // detailSig keys the memoized detail body. It captures every input that changes
@@ -136,6 +142,7 @@ func rowFromSnapshot(s *downloader.Session, snap downloader.SessionSnapshot) ses
 		downloadSpeed: snap.DownloadSpeed,
 		uploadSpeed:   snap.UploadSpeed,
 		uploadedBytes: snap.UploadedBytes,
+		seq:           snap.Sequence,
 	}
 	row.transferSpeed = row.downloadSpeed
 	if row.completed {
@@ -257,6 +264,11 @@ func (m *model) buildDetailSnapshot() {
 	}
 	if !row.metadataMode {
 		d.pieceStates = s.GetPieceStates()
+	}
+	if row.seq.Active {
+		d.seq = s.SequenceStatus()
+	} else if !row.metadataMode {
+		d.multiFile = len(s.Files()) > 1
 	}
 	m.detail = d
 	m.detailVersion++

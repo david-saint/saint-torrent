@@ -616,10 +616,62 @@ func (m model) viewAddConfirm() string {
 		return sb.String()
 	}
 
-	sb.WriteString(renderHelp([][2]string{
-		{"y", "Yes, Confirm Download"}, {"n", "No, Skip"}, {"q", "Quit"},
-	}, helpColumns, st, m.width))
+	keys := [][2]string{{"y", "Yes, Confirm Download"}, {"n", "No, Skip"}, {"q", "Quit"}}
+	switch {
+	case item.episodes != nil:
+		sb.WriteString(seasonCallout(st, item, bw, g))
+		keys = [][2]string{
+			{"s", fmt.Sprintf("In episodes, %d at a time…", item.episodes.BatchSize)},
+			{"y", "Everything now"}, {"n", "No, Skip"}, {"q", "Quit"},
+		}
+	case item.magnetSeason:
+		batch := downloader.DefaultSequenceBatchSize
+		sb.WriteString(g + st.AccentBold.Render("◆ This looks like a season") + "\n")
+		sb.WriteString(g + "  " + st.Muted.Render(truncateRight("A magnet link lists its files only once added, from its peers.", bw-2)) + "\n")
+		sb.WriteString(g + "  " + st.Primary.Render(truncateRight(fmt.Sprintf(
+			"With s, its episodes are planned the moment they are known: %d at a time, pausing after each batch.", batch), bw-2)) + "\n")
+		sb.WriteString(g + "  " + st.Muted.Render(truncateRight("Press e in its details to change the plan.", bw-2)) + "\n\n")
+		keys = [][2]string{
+			{"s", fmt.Sprintf("In episodes, %d at a time", batch)},
+			{"y", "Everything now"}, {"n", "No, Skip"}, {"q", "Quit"},
+		}
+	}
+	sb.WriteString(renderHelp(keys, helpColumns, st, m.width))
 	sb.WriteString("\n")
+	return sb.String()
+}
+
+// seasonCallout tells the user a torrent looks like a season and what "s"
+// would do with it.
+func seasonCallout(st styles, item pendingItem, bw int, g string) string {
+	plan := item.episodes
+	var total int64
+	subs := 0
+	for _, ep := range plan.Episodes {
+		if ep.File < len(item.files) {
+			total += item.files[ep.File].Length
+		}
+		subs += len(ep.Companions)
+	}
+	n := len(plan.Episodes)
+	first, last := plan.Episodes[0].Label, plan.Episodes[n-1].Label
+	line1 := st.Emphasis.Render(fmt.Sprintf("%d episodes", n)) + "  " + st.Primary.Render(first+" → "+last) +
+		st.Dim.Render("  ·  ") + st.Muted.Render("about "+formatBytes(total/int64(n))+" each")
+	var extras []string
+	if subs > 0 {
+		extras = append(extras, fmt.Sprintf("%d subtitle files follow their episode", subs))
+	}
+	if len(plan.Excluded) > 0 {
+		extras = append(extras, fmt.Sprintf("%d samples and extras left out", len(plan.Excluded)))
+	}
+	var sb strings.Builder
+	sb.WriteString(g + st.AccentBold.Render("◆ This looks like a season") + "\n")
+	sb.WriteString(g + "  " + truncateRight(line1, bw-2) + "\n")
+	if len(extras) > 0 {
+		sb.WriteString(g + "  " + st.Muted.Render(truncateRight(strings.Join(extras, "  ·  "), bw-2)) + "\n")
+	}
+	sb.WriteString(g + "  " + st.Primary.Render(truncateRight(fmt.Sprintf(
+		"Download them in order, %d at a time, and pause after each batch?", plan.BatchSize), bw-2)) + "\n\n")
 	return sb.String()
 }
 

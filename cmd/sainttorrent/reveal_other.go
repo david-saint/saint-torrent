@@ -20,3 +20,12 @@ func revealCommand(path string) (*exec.Cmd, error) {
 	}
 	return exec.Command("xdg-open", filepath.Dir(path)), nil
 }
+
+// openCommand builds the OS command that opens path in its default
+// application (the episode planner's "play").
+func openCommand(path string) (*exec.Cmd, error) {
+	if runtime.GOOS == "darwin" {
+		return exec.Command("/usr/bin/open", path), nil
+	}
+	return exec.Command("xdg-open", path), nil
+}
