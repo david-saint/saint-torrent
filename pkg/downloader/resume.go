@@ -640,6 +640,9 @@ func (s *Session) finishVerify() {
 	}
 	s.verifying = false
 	s.verifyFullScan = false
+	// Verification settled the piece states: re-derive the episode plan.
+	seqChanged := s.recomputeSequenceLocked()
+	onStateChange := s.OnStateChange
 	// Skip the state write if the session is closing so a late finish can't resurrect a
 	// .state file that RemoveSession is deleting.
 	if !s.closing && !s.closed {
@@ -660,6 +663,9 @@ func (s *Session) finishVerify() {
 	s.mu.Unlock()
 
 	s.flushState()
+	if seqChanged && onStateChange != nil {
+		onStateChange()
+	}
 
 	if completedNow {
 		select {
@@ -1037,6 +1043,8 @@ func (s *Session) markPieceCompleted(index int64) {
 	s.lastErr = nil
 	s.statusErr = nil
 	s.signalPieceWaitersLocked(index)
+	seqChanged := s.sequence != nil && s.sequencePieceCompletedLocked(index)
+	onStateChange := s.OnStateChange
 	// Skip the resume persist if the session is closing so a late piece write (the
 	// async pool is not awaited by Close) cannot recreate a .state file a remove is
 	// deleting — mirroring finishVerify.
@@ -1058,6 +1066,11 @@ func (s *Session) markPieceCompleted(index int64) {
 	// Notify active peers
 	s.broadcastHave(uint32(index))
 
+	// An episode finished and the plan moved on: persist the new priorities.
+	if seqChanged && onStateChange != nil {
+		onStateChange()
+	}
+
 	if completedNow {
 		select {
 		case s.resumeCh <- struct{}{}:
@@ -1076,6 +1089,7 @@ func (s *Session) resetProgressAfterStorageRepair(index int64) {
 	s.markPadPiecesCompleteLocked() // no file backs them, so no repair touched them
 	s.recomputeNeededLocked()
 	s.recomputeStatsLocked()
+	s.recomputeSequenceLocked()
 	s.lastErr = nil
 	s.statusErr = nil
 	s.signalPieceWaitersLocked(index)

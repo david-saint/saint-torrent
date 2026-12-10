@@ -11,6 +11,7 @@ A beautiful, high-performance BitTorrent client for the terminal, written in Go.
 - 📊 **Real-time Statistics:** Track download/upload speeds, percent completion, connected peers, and session statistics.
 - 🗺️ **Visual Piece Map:** A live, retro piece-map visualizer showing which pieces are completed, downloading, or pending.
 - 📂 **Interactive File Explorer:** Browse files inside multi-file torrents and set custom file-level priorities.
+- 📺 **Episode Batches:** Download a season in order, a few episodes at a time, pausing after each batch until you start the next (see [Episode batches](#episode-batches)).
 - 📶 **DHT Support:** Bootstraps peer discovery via Distributed Hash Tables (DHT) if trackers are unavailable.
 - 🛑 **Rate Limiting:** Set global download and upload speed limits directly in the TUI.
 - 🔎 **Optional HTTP Stats:** Opt-in JSON stats endpoint for monitoring and headless scripting.
@@ -28,6 +29,7 @@ A beautiful, high-performance BitTorrent client for the terminal, written in Go.
 - `a` - Add a new torrent (prompt accepts local filepath or Magnet URI)
 - `d` - Set a global download speed limit (in KB/s)
 - `u` - Set a global upload speed limit (in KB/s)
+- `n` - Start the next batch of the selected torrent's episode plan
 - `x` - Delete the selected torrent task (keeps downloaded files)
 - `X` - Delete the selected torrent task and its downloaded files
 
@@ -36,9 +38,28 @@ A beautiful, high-performance BitTorrent client for the terminal, written in Go.
 - `space` - Pause or resume the torrent
 - `f` - Open the File Explorer for this torrent
 - `o` - Open this torrent's file/folder location in your file manager (Finder on macOS)
+- `e` - Plan episodes, or edit the torrent's episode plan
+- `n` - Start the next batch of the episode plan now
+- `w` - Play the next ready episode in your default player
+- `c` - Switch the plan between pausing after each batch and keeping going
 - `x` - Delete the torrent task (keeps downloaded files)
 - `X` - Delete the torrent task and its downloaded files
 - `q` or `Ctrl+C` - Quit
+
+### Add Confirmation View
+- `y` - Add the torrent and download everything
+- `s` - When the torrent looks like a season: open the episode planner (for a magnet link, add it with its episodes planned once its file list arrives)
+- `n` - Skip this torrent
+- `q` or `Ctrl+C` - Quit
+
+### Episode Planner View
+- `enter` - Start the plan (or save it, when editing a torrent's plan)
+- `left`/`right` - Smaller or bigger batches
+- `p` - Pause after each batch, or keep going
+- `space` - Include or leave out the selected episode
+- `up`/`down` or `k`/`j` - Select an episode
+- `J`/`K` - Move the selected episode down/up
+- `esc` - Go back without changing anything
 
 ### File Explorer View
 - `esc` - Go back to the Torrent Details view
@@ -50,10 +71,20 @@ A beautiful, high-performance BitTorrent client for the terminal, written in Go.
 
 ---
 
+## Episode batches
+
+When a `.torrent` holds a season, the add-confirmation screen says so and offers `s`, "In episodes, 3 at a time". The planner lists the episodes in order: files are sorted by their episode tag (`S01E02`, `1x02`, `Episode 2`, `E02`), falling back to natural name order; subtitles that name an episode download with it; samples and release clutter (`.nfo`, `.txt`, …) are left out. Reorder or untick episodes, pick the batch size, and choose whether to pause after each batch or keep going.
+
+While a batch runs, the current episode gets the swarm first and the next one only takes peers the current one cannot use, so the episode you are about to watch finishes first and no bandwidth sits idle. Episodes past the batch are not downloaded. When the batch is done the torrent seeds what it has and waits: press `n` (list or details) for the next batch, `c` to drop the pauses, `w` to play the next ready episode. The plan is saved with the torrent, so it survives a restart.
+
+A magnet link has no file list until its peers send it, so for a magnet whose name looks like a season (`S01`, `Season 2`, `Complete Series`) the confirmation screen offers `s` anyway: the torrent is added and its episodes are planned (3 at a time, pausing after each batch) the moment the file list arrives, before any episode is requested. Change the plan with `e` in its details. A plan drives its episodes' file priorities, so changing one of them in the File Explorer lasts only until the plan next moves on.
+
+---
+
 ## Installation
 
 ### Prerequisites
-- Go 1.26.11 or later (older Go installs with `GOTOOLCHAIN=auto`, the default, fetch it automatically; the floor keeps known standard-library security fixes in every build).
+- Go 1.26.12 or later (older Go installs with `GOTOOLCHAIN=auto`, the default, fetch it automatically; the floor keeps known standard-library security fixes in every build).
 
 ### Build from Source
 Clone the repository and build the binary:

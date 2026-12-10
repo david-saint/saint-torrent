@@ -99,16 +99,20 @@ func renderListMono(m *model) string {
 	if m.flash != "" {
 		head.WriteString(g + st.Warn.Render(truncateRight(sanitizeText(m.flash), bw)) + "\n")
 	}
-	help := renderHelp([][2]string{
+	help := renderHelp(withListSequenceKey([][2]string{
 		{"↑/↓", "Select"}, {"pgup/pgdn", "Page"},
 		{"enter", "Details"}, {"space", spaceActionHelp}, {"o", "Open"}, {"a", "Add"},
 		{"d", "Down"}, {"u", "Up"}, {"x", "Delete"}, {"X", "Delete+Files"}, {"t", "Theme"}, {"q", "Quit"},
-	}, listHelpColumns, st, m.width)
+	}, m), listHelpColumns, st, m.width)
 
 	var sb strings.Builder
 	sb.WriteString(prefix)
 	if len(m.rows) > 0 {
-		capacity := dashboardCapacity(m.height, prefix, head.String(), help, 3, len(m.rows))
+		linesPer := 3
+		if anySequenced(m.rows) {
+			linesPer = 4 // a plan adds a note line under its row
+		}
+		capacity := dashboardCapacity(m.height, prefix, head.String(), help, linesPer, len(m.rows))
 		start, end := visibleSessionRange(len(m.rows), m.selectedIdx, capacity)
 		for i := start; i < end; i++ {
 			sb.WriteString(monoRow(m, st, col, i == m.selectedIdx, m.rows[i]))
@@ -223,7 +227,11 @@ func monoRow(m *model, st styles, col listLayout, selected bool, row sessionRow)
 	if meterSuffix != "" {
 		bar += " " + spdSt.Render(meterSuffix)
 	}
-	b.WriteString(gutterStr(m.width) + bar + "\n\n")
+	b.WriteString(gutterStr(m.width) + bar + "\n")
+	if note := sequenceRowNote(st, row.seq, bodyWidth(m.width)-2); note != "" {
+		b.WriteString(gutterStr(m.width) + "  " + note + "\n")
+	}
+	b.WriteString("\n")
 	return b.String()
 }
 
@@ -278,6 +286,15 @@ func renderDetailsMono(m *model) string {
 	sb.WriteString(g + st.Dim.Render(completeLabel) + "  " + st.Bold.Render(fmt.Sprintf("%.1f%%", pct)) + "\n")
 	sb.WriteString(g + hairBar(pct, bw, st.Accent, st.Track) + "\n\n")
 
+	if title, lines := sequenceDetailLines(st, d.seq, bw); title != "" {
+		sb.WriteString(g + title + "\n")
+		sb.WriteString(dividerLine(st, m.width) + "\n")
+		for _, l := range lines {
+			sb.WriteString(g + l + "\n")
+		}
+		sb.WriteString("\n")
+	}
+
 	transferSpeed := row.transferSpeed
 	direction := "↓ "
 	if row.completed {
@@ -330,11 +347,11 @@ func renderDetailsMono(m *model) string {
 		sb.WriteString(g + st.Warn.Render(truncateRight(sanitizeText(m.flash), bw)) + "\n")
 	}
 	sb.WriteString(dividerLine(st, m.width) + "\n")
-	sb.WriteString(renderHelp([][2]string{
+	sb.WriteString(renderHelp(withSequenceKeys([][2]string{
 		{"↑/↓", "Scroll"}, {"pgup/pgdn", "Page"},
 		{"esc", "Back"}, {"space", spaceActionHelp}, {"f", "Files"}, {"o", "Open"},
 		{"x", "Delete"}, {"X", "Delete+Files"}, {"t", "Theme"}, {"q", "Quit"},
-	}, helpColumns, st, m.width))
+	}, d), helpColumns, st, m.width))
 	sb.WriteString("\n")
 	return sb.String()
 }

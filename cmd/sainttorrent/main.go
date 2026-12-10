@@ -117,6 +117,7 @@ const (
 	viewInput
 	viewDeleteConfirm
 	viewAddConfirm
+	viewPlanEpisodes // episode batches planner (episodes.go)
 )
 
 type pendingItem struct {
@@ -127,6 +128,15 @@ type pendingItem struct {
 	downloadPaths downloadPathOptions
 	isDuplicate   bool
 	respChan      chan addTorrentResponse
+	// files and episodes are set for a .torrent whose files look like a
+	// season (downloader.DetectEpisodes); the confirm screen then offers the
+	// episode planner.
+	files    []torrent.File
+	episodes *downloader.SequencePlan
+	// magnetSeason marks a magnet link whose name looks like a season: its
+	// files are unknown until its metadata arrives, so "s" plans its
+	// episodes then (Session.PlanEpisodesWhenKnown).
+	magnetSeason bool
 }
 
 func (p pendingItem) pathOptions() downloadPathOptions {
@@ -303,6 +313,7 @@ type model struct {
 	deleteOriginView viewMode
 	pendingItems     []pendingItem
 	pendingIdx       int
+	planner          planner // the episode planner's state (viewPlanEpisodes)
 
 	// UI/responsiveness + theming
 	width          int
@@ -735,6 +746,8 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				m.textInput.Placeholder = "Upload limit in KB/s (0 for unlimited)"
 			case "o":
 				m.openSelectedLocation()
+			case "n":
+				m.sequenceNextBatch()
 			case "x":
 				m.startDelete(false, viewList)
 			case "X":
@@ -780,6 +793,14 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				}
 			case "o":
 				m.openSelectedLocation()
+			case "n":
+				m.sequenceNextBatch()
+			case "c":
+				m.sequenceTogglePause()
+			case "w":
+				m.sequencePlay()
+			case "e":
+				m.openPlannerForSession()
 			case "x":
 				m.startDelete(false, viewDetail)
 			case "X":
@@ -880,6 +901,9 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				m.resumePendingOr(viewList)
 			}
 
+		case viewPlanEpisodes:
+			return m.updatePlanner(msg.String())
+
 		case viewAddConfirm:
 			if m.addConfirmErr != nil {
 				switch msg.String() {
@@ -922,6 +946,11 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 					m.advancePending()
 				}
 				return m, nil
+			case "s", "S":
+				if !m.confirmAddBusy {
+					return m, m.openPlannerForPending()
+				}
+				return m, nil
 			}
 		}
 
@@ -959,7 +988,7 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		var newPending []pendingItem
 		paths := socketDownloadPaths(msg.msg, m.downloadPaths)
 		for _, item := range msg.msg.Items {
-			name, hashHex, err := parseItem(item)
+			name, hashHex, files, err := parseItemFiles(item)
 			isDuplicate := false
 			if err == nil && hashHex != "" {
 				if m.manager.GetSession(hashHex) != nil {
@@ -979,6 +1008,11 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				downloadDir:   paths.primary,
 				downloadPaths: paths,
 				isDuplicate:   isDuplicate,
+			}
+			if plan, ok := downloader.DetectEpisodes(files); ok {
+				pItem.files, pItem.episodes = files, plan
+			} else if err == nil && files == nil && downloader.LooksLikeSeasonName(name) {
+				pItem.magnetSeason = true
 			}
 			newPending = append(newPending, pItem)
 		}
@@ -1142,6 +1176,8 @@ func (m model) View() string {
 			sb.WriteString(m.viewDeleteConfirm())
 		case viewAddConfirm:
 			sb.WriteString(m.viewAddConfirm())
+		case viewPlanEpisodes:
+			sb.WriteString(m.viewPlanner())
 		}
 		out = sb.String()
 	}
@@ -1151,7 +1187,7 @@ func (m model) View() string {
 	switch m.viewMode {
 	case viewDetail:
 		out = verticalSlice(out, m.detailScroll, m.height)
-	case viewList, viewFiles:
+	case viewList, viewFiles, viewPlanEpisodes:
 		// Keep the header + list (incl. the selected row) and let the help
 		// block clip from the bottom when the terminal is too short for all of it.
 		out = verticalSlice(out, 0, m.height)
@@ -1290,26 +1326,33 @@ func canonicalItem(item string) (canonical string, isMagnet bool, err error) {
 }
 
 func parseItem(item string) (name string, hashHex string, err error) {
+	name, hashHex, _, err = parseItemFiles(item)
+	return name, hashHex, err
+}
+
+// parseItemFiles is parseItem plus the file list of a .torrent (nil for a
+// magnet link, whose files are not known until its metadata arrives).
+func parseItemFiles(item string) (name string, hashHex string, files []torrent.File, err error) {
 	item, isMagnet, err := canonicalItem(item)
 	if err != nil {
-		return "", "", err
+		return "", "", nil, err
 	}
 	if isMagnet {
 		mag, err := torrent.ParseMagnet(item)
 		if err != nil {
-			return "", "", err
+			return "", "", nil, err
 		}
-		return mag.Name, fmt.Sprintf("%x", mag.InfoHash), nil
+		return mag.Name, fmt.Sprintf("%x", mag.InfoHash), nil, nil
 	}
 	data, err := readTorrentFile(item)
 	if err != nil {
-		return "", "", err
+		return "", "", nil, err
 	}
 	tor, err := torrent.Parse(data)
 	if err != nil {
-		return "", "", err
+		return "", "", nil, err
 	}
-	return tor.Name, fmt.Sprintf("%x", tor.InfoHash), nil
+	return tor.Name, fmt.Sprintf("%x", tor.InfoHash), tor.Files, nil
 }
 
 // readTorrentFile reads a .torrent from disk the way the manager does
@@ -2316,7 +2359,7 @@ func main() {
 			continue
 		}
 
-		name, hashHex, err := parseItem(item)
+		name, hashHex, files, err := parseItemFiles(item)
 		isDuplicate := false
 		if err == nil && hashHex != "" {
 			if mgr.GetSession(hashHex) != nil {
@@ -2328,14 +2371,20 @@ func main() {
 			displayName = name
 		}
 		displayName = displayText(displayName)
-		initialPending = append(initialPending, pendingItem{
+		pItem := pendingItem{
 			rawURL:        item,
 			displayName:   displayName,
 			infoHashHex:   hashHex,
 			downloadDir:   downloadDir,
 			downloadPaths: downloadPaths,
 			isDuplicate:   isDuplicate,
-		})
+		}
+		if plan, ok := downloader.DetectEpisodes(files); ok {
+			pItem.files, pItem.episodes = files, plan
+		} else if err == nil && files == nil && downloader.LooksLikeSeasonName(name) {
+			pItem.magnetSeason = true
+		}
+		initialPending = append(initialPending, pItem)
 	}
 
 	startupWarns = leadStartupWarnings(exposureWarn, persistWarn, startupWarns)

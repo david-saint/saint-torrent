@@ -1242,6 +1242,11 @@ func (s *Session) runPeerMessageLoop(client *peer.Client, conn net.Conn, peerAdd
 		}
 	}
 
+	// sentNotInterested records that we told the peer we wanted nothing (the
+	// wanted files were complete). When more becomes wanted (a file priority
+	// change, the next batch of an episode plan) a Notify makes us say
+	// Interested again.
+	var sentNotInterested bool
 	sendInitialPeerState := func() {
 		s.mu.RLock()
 		numPieces := len(s.PieceStates)
@@ -1269,6 +1274,7 @@ func (s *Session) runPeerMessageLoop(client *peer.Client, conn net.Conn, peerAdd
 		} else {
 			_ = client.SendInterested()
 		}
+		sentNotInterested = isComplete
 		maybeAdvertiseAllowedFast()
 	}
 
@@ -2932,6 +2938,15 @@ peerLoop:
 			// The choker changed our choke state, pieces completed, or endgame
 			// began.
 			syncChoke()
+			if sentNotInterested && initializedPeersAndBitfield {
+				s.mu.RLock()
+				wantMore := !s.isCompletedLocked()
+				s.mu.RUnlock()
+				if wantMore {
+					_ = client.SendInterested()
+					sentNotInterested = false
+				}
+			}
 			if initializedPeersAndBitfield {
 				_ = client.SendQueuedHaves()
 			} else {

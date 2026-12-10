@@ -1078,6 +1078,8 @@ type PersistedTorrent struct {
 	Paused               bool           `json:"paused"`
 	FilePriorities       []FilePriority `json:"file_priorities,omitempty"`
 	AddedAt              *time.Time     `json:"added_at,omitempty"`
+	// Sequence is the torrent's episode plan (episode batches), if any.
+	Sequence *SequencePlan `json:"sequence,omitempty"`
 	// Private records BEP 27, so a restore that falls back to the magnet URI
 	// keeps the torrent off DHT and PEX.
 	Private bool `json:"private,omitempty"`
@@ -1131,6 +1133,10 @@ func (m *TorrentManager) getSnapshotLocked() PersistedState {
 		private := sess.Torrent.Private
 		quarantined := sess.quarantined
 		crashNote := sess.quarantineNote
+		sequence := sess.sequence.Clone()
+		if sequence == nil {
+			sequence = sess.pendingSequence.Clone()
+		}
 		sess.mu.RUnlock()
 
 		var addedAtPtr *time.Time
@@ -1151,6 +1157,7 @@ func (m *TorrentManager) getSnapshotLocked() PersistedState {
 			Private:              private,
 			Quarantined:          quarantined,
 			CrashNote:            crashNote,
+			Sequence:             sequence,
 		})
 	}
 
@@ -1775,6 +1782,8 @@ func (m *TorrentManager) EnablePersistence(stateDir string) (string, error) {
 				}
 				sess.mu.Unlock()
 			}
+			// After the priorities, which the plan then drives.
+			sess.restoreSequence(entry.Sequence)
 			if quarantined && freshCrash {
 				restoreFailMu.Lock()
 				crashPausedCount++

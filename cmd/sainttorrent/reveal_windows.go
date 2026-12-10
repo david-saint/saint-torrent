@@ -32,3 +32,16 @@ func explorerPath() string {
 	}
 	return "explorer.exe"
 }
+
+// openCommand opens path in its default application through Explorer, with
+// the same quoting as revealCommand.
+func openCommand(path string) (*exec.Cmd, error) {
+	q, ok := quoteExplorerArg(path)
+	if !ok {
+		return nil, fmt.Errorf("cannot pass %q to Explorer", path)
+	}
+	exe := explorerPath()
+	cmd := exec.Command(exe)
+	cmd.SysProcAttr = &syscall.SysProcAttr{CmdLine: `"` + exe + `" ` + q}
+	return cmd, nil
+}
